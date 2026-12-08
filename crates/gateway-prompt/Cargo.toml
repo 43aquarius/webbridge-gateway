@@ -1,0 +1,8 @@
+[package]
+name = "gateway-prompt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gateway-core = { path = "../gateway-core" }
+serde_json.workspace = true

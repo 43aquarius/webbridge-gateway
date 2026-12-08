@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "mock",
+  "name": "Local Mock Web Target",
+  "tier": "tier1_dedicated",
+  "home_url": "http://127.0.0.1:19999/",
+  "url_patterns": ["http://127.0.0.1:19999/*"],
+  "allow_tool_calling": true,
+  "allow_iframes": false,
+  "attach_workers": false,
+  "capabilities": {
+    "supports_attachments": false,
+    "supports_thinking_stream": false,
+    "preferred_input_mode": "cdp_insert_text"
+  }
+}

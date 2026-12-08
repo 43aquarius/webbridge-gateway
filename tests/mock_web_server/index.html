@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>WebBridge Mock AI Web Target</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 800px; margin: 24px auto; padding: 0 16px; }
+    #log { border: 1px solid #ddd; padding: 12px; min-height: 160px; white-space: pre-wrap; margin-bottom: 12px; }
+    textarea { width: 100%; height: 90px; }
+    .iframes { display: flex; gap: 8px; margin-top: 16px; }
+    iframe { width: 32%; height: 60px; border: 1px solid #ccc; }
+  </style>
+</head>
+<body>
+  <h2>WebBridge Mock AI Chat Target</h2>
+  <div id="log"></div>
+  <textarea id="chat-input" placeholder="输入消息并按 Enter 发送..."></textarea>
+  <div>
+    <button id="send-btn" type="button">Send</button>
+    <button id="stop-btn" type="button" style="display:none">Stop</button>
+  </div>
+
+  <!-- 同源 iframe + 跨域 data: iframe + 运行期动态插入 iframe 隔离测试 -->
+  <div class="iframes" id="iframe-host">
+    <iframe id="same-origin" src="/same-origin-frame"></iframe>
+    <iframe id="cross-origin" sandbox="allow-scripts" srcdoc="<script>parent.postMessage({type:'cross-origin-check',hasBinding:typeof window.__wbEmit==='function'},'*')</script>"></iframe>
+  </div>
+
+  <script>
+    const logEl = document.getElementById('log');
+    const inputEl = document.getElementById('chat-input');
+    const sendBtn = document.getElementById('send-btn');
+    const stopBtn = document.getElementById('stop-btn');
+    let activeAbort = null;
+
+    window.__iframeIsolationResults = {};
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.type) {
+        window.__iframeIsolationResults[e.data.type] = e.data.hasBinding;
+      }
+    });
+
+    // 动态创建的 iframe（验证子 frame 无法拿到主 frame 的 executionContextId Binding）
+    setTimeout(() => {
+      const dyn = document.createElement('iframe');
+      dyn.id = 'dynamic-iframe';
+      dyn.src = '/same-origin-frame';
+      document.getElementById('iframe-host').appendChild(dyn);
+    }, 100);
+
+    async function sendPrompt() {
+      const prompt = inputEl.value;
+      if (!prompt.trim()) return;
+      inputEl.value = '';
+      logEl.textContent += '\n[USER]\n' + prompt + '\n[ASSISTANT]\n';
+      stopBtn.style.display = 'inline-block';
+      activeAbort = new AbortController();
+      try {
+        const res = await fetch('/api/mock/completion', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt }),
+          signal: activeAbort.signal,
+        });
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (!payload) continue;
+            const obj = JSON.parse(payload);
+            if (obj.type === 'delta') logEl.textContent += obj.text;
+          }
+        }
+      } catch (_) {
+      } finally {
+        stopBtn.style.display = 'none';
+        activeAbort = null;
+      }
+    }
+
+    sendBtn.addEventListener('click', sendPrompt);
+    stopBtn.addEventListener('click', () => { if (activeAbort) activeAbort.abort(); });
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendPrompt();
+      }
+    });
+  </script>
+</body>
+</html>

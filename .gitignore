@@ -1,0 +1,9 @@
+/target
+/data
+*.db
+*.db-shm
+*.db-wal
+gateway.toml
+tests/fixtures/captured/
+.env
+.env.*

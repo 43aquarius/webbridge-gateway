@@ -1,0 +1,10 @@
+[package]
+name = "gateway-parser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gateway-core = { path = "../gateway-core" }
+jsonschema.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

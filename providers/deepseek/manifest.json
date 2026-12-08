@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "deepseek",
+  "name": "DeepSeek Web",
+  "tier": "tier1_dedicated",
+  "home_url": "https://chat.deepseek.com/",
+  "url_patterns": ["https://chat.deepseek.com/*"],
+  "allow_tool_calling": true,
+  "allow_iframes": false,
+  "attach_workers": false,
+  "capabilities": {
+    "supports_attachments": true,
+    "max_attachments_per_turn": 10,
+    "max_inline_chars": 2500,
+    "max_turn_inline_chars": 4500,
+    "supports_thinking_stream": true,
+    "preferred_input_mode": "cdp_insert_text"
+  }
+}

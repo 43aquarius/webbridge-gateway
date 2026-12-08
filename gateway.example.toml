@@ -1,0 +1,22 @@
+[server]
+bind = "127.0.0.1:18789"
+auth_token_env = "WEBBRIDGE_TOKEN"
+sse_heartbeat_secs = 10
+# grace_window: 断连后保留生成并在宽限期内允许重连重放
+# immediate_abort: 断连 500ms 防抖后立即点击网页停止
+on_client_disconnect = "grace_window"
+reconnect_grace_secs = 15
+idempotency_ttl_secs = 60
+max_replay_buffer_bytes = 4194304
+
+[cdp]
+# 留空时默认连接 http://127.0.0.1:9222（由你手动或脚本以独立 user-data-dir 启动的 Chrome/Edge）
+debug_base_url = "http://127.0.0.1:9222"
+provider_dir = "./providers"
+default_provider = "deepseek"
+
+[models."web/deepseek"]
+provider = "deepseek"
+
+[models."web/mock"]
+provider = "mock"

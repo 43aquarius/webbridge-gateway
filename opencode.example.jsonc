@@ -1,0 +1,55 @@
+// 复制或合并到 %USERPROFILE%\.config\opencode\opencode.jsonc (Windows)
+// 或 ~/.config/opencode/opencode.jsonc (macOS/Linux)
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "webbridge/deepseek-web",
+  "providers": {
+    "webbridge": {
+      "name": "WebBridge Local",
+      "env": ["WEBBRIDGE_TOKEN"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "headers": {
+        "X-WebBridge-Client": "opencode"
+      },
+      "settings": {
+        "baseURL": "http://127.0.0.1:18789/v1",
+        "headerTimeout": 600000,
+        "chunkTimeout": 300000
+      },
+      "models": {
+        "deepseek-web": {
+          "name": "DeepSeek Web (via WebBridge)",
+          "modelID": "web/deepseek",
+          "capabilities": {
+            "tools": true,
+            "temperature": false,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": {
+              "supported": true,
+              "toggle": true
+            }
+          },
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "mock-web": {
+          "name": "Mock Web Target (Local Test)",
+          "modelID": "web/mock",
+          "capabilities": {
+            "tools": true,
+            "temperature": false,
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "gateway-cdp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+gateway-core = { path = "../gateway-core" }
+gateway-parser = { path = "../gateway-parser" }
+gateway-prompt = { path = "../gateway-prompt" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
