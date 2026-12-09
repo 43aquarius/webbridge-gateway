@@ -7,6 +7,7 @@
     body { font-family: system-ui, sans-serif; max-width: 800px; margin: 24px auto; padding: 0 16px; }
     #log { border: 1px solid #ddd; padding: 12px; min-height: 160px; white-space: pre-wrap; margin-bottom: 12px; }
     textarea { width: 100%; height: 90px; }
+    .controls { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
     .iframes { display: flex; gap: 8px; margin-top: 16px; }
     iframe { width: 32%; height: 60px; border: 1px solid #ccc; }
   </style>
@@ -14,10 +15,13 @@
 <body>
   <h2>WebBridge Mock AI Chat Target</h2>
   <div id="log"></div>
+  <div id="attachment-status">No attachment</div>
   <textarea id="chat-input" placeholder="输入消息并按 Enter 发送..."></textarea>
-  <div>
+  <div class="controls">
+    <input id="file-upload" type="file" />
     <button id="send-btn" type="button">Send</button>
     <button id="stop-btn" type="button" style="display:none">Stop</button>
+    <button id="new-chat-btn" type="button">New Chat</button>
   </div>
 
   <!-- 同源 iframe + 跨域 data: iframe + 运行期动态插入 iframe 隔离测试 -->
@@ -29,15 +33,46 @@
   <script>
     const logEl = document.getElementById('log');
     const inputEl = document.getElementById('chat-input');
+    const fileEl = document.getElementById('file-upload');
+    const attachStatusEl = document.getElementById('attachment-status');
     const sendBtn = document.getElementById('send-btn');
     const stopBtn = document.getElementById('stop-btn');
+    const newChatBtn = document.getElementById('new-chat-btn');
     let activeAbort = null;
 
+    window.__mockAttachmentReady = false;
+    window.__mockAttachmentName = '';
+    window.__mockAttachmentText = '';
+    window.__mockRequestCount = 0;
+    window.__mockResetCount = 0;
     window.__iframeIsolationResults = {};
+
     window.addEventListener('message', (e) => {
       if (e.data && e.data.type) {
         window.__iframeIsolationResults[e.data.type] = e.data.hasBinding;
       }
+    });
+
+    fileEl.addEventListener('change', async () => {
+      const f = fileEl.files && fileEl.files[0];
+      if (!f) return;
+      window.__mockAttachmentReady = false;
+      window.__mockAttachmentName = f.name;
+      attachStatusEl.textContent = 'Uploading ' + f.name + '...';
+      const content = await f.text();
+      window.__mockAttachmentText = content;
+      window.__mockAttachmentReady = true;
+      attachStatusEl.textContent = 'Attached: ' + f.name + ' (' + content.length + ' chars)';
+    });
+
+    newChatBtn.addEventListener('click', () => {
+      logEl.textContent = '';
+      inputEl.value = '';
+      window.__mockAttachmentReady = false;
+      window.__mockAttachmentName = '';
+      window.__mockAttachmentText = '';
+      attachStatusEl.textContent = 'No attachment';
+      window.__mockResetCount += 1;
     });
 
     // 动态创建的 iframe（验证子 frame 无法拿到主 frame 的 executionContextId Binding）
@@ -50,16 +85,29 @@
 
     async function sendPrompt() {
       const prompt = inputEl.value;
-      if (!prompt.trim()) return;
+      if (!prompt.trim() && !window.__mockAttachmentText) return;
       inputEl.value = '';
-      logEl.textContent += '\n[USER]\n' + prompt + '\n[ASSISTANT]\n';
+      const attachmentName = window.__mockAttachmentName;
+      const attachmentText = window.__mockAttachmentText;
+      window.__mockAttachmentReady = false;
+      window.__mockAttachmentName = '';
+      window.__mockAttachmentText = '';
+      attachStatusEl.textContent = 'No attachment';
+      fileEl.value = '';
+      window.__mockRequestCount += 1;
+
+      logEl.textContent += '\n[USER]\n' + prompt + (attachmentName ? '\n[ATTACHMENT: ' + attachmentName + ']' : '') + '\n[ASSISTANT]\n';
       stopBtn.style.display = 'inline-block';
       activeAbort = new AbortController();
       try {
         const res = await fetch('/api/mock/completion', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt }),
+          body: JSON.stringify({
+            prompt,
+            attachment_name: attachmentName,
+            attachment_text: attachmentText,
+          }),
           signal: activeAbort.signal,
         });
         const reader = res.body.getReader();

@@ -1,3 +1,4 @@
+pub mod auxiliary;
 pub mod openai_chat;
 pub mod replay;
 

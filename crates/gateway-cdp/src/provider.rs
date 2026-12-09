@@ -25,6 +25,20 @@ pub struct ProviderCapabilities {
     pub supports_thinking_stream: bool,
     #[serde(default = "default_input_mode")]
     pub preferred_input_mode: String,
+    #[serde(default)]
+    pub file_input_selector: Option<String>,
+    #[serde(default = "default_attachment_ready_timeout_secs")]
+    pub attachment_ready_timeout_secs: u64,
+}
+
+impl ProviderCapabilities {
+    pub fn file_input_selector_or_default(&self) -> &str {
+        self.file_input_selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("input[type=\"file\"]")
+    }
 }
 
 fn default_max_attachments() -> usize {
@@ -38,6 +52,9 @@ fn default_max_turn_inline() -> usize {
 }
 fn default_input_mode() -> String {
     "cdp_insert_text".into()
+}
+fn default_attachment_ready_timeout_secs() -> u64 {
+    15
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -10,13 +10,17 @@ idempotency_ttl_secs = 60
 max_replay_buffer_bytes = 4194304
 
 [cdp]
-# 留空时默认连接 http://127.0.0.1:9222（由你手动或脚本以独立 user-data-dir 启动的 Chrome/Edge）
+# 所有模型共用同一个本地调试浏览器进程（按 model 自动路由到对应标签页，不存在时自动打开）
 debug_base_url = "http://127.0.0.1:9222"
 provider_dir = "./providers"
 default_provider = "deepseek"
+user_data_dir = "./.webbridge-profile"
 
 [models."web/deepseek"]
 provider = "deepseek"
+
+[models."web/yuanbao"]
+provider = "yuanbao"
 
 [models."web/mock"]
 provider = "mock"

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.1)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
-        default: "v0.1.1"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -65,9 +65,8 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/"
           Copy-Item -Recurse "providers" "$stage/providers"
           Copy-Item "gateway.example.toml" "$stage/"
-          Copy-Item "opencode.example.jsonc" "$stage/"
-          Copy-Item "start-deepseek.bat" "$stage/"
-          Copy-Item "start-probe.bat" "$stage/"
+          Copy-Item "opencode.example.json" "$stage/"
+          Copy-Item "start.bat" "$stage/"
           Copy-Item "README.md" "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/webbridge-$tag-${{ matrix.target }}.zip" -Force
 
@@ -80,7 +79,8 @@ jobs:
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$STAGE/"
           cp -r providers "$STAGE/providers"
-          cp gateway.example.toml opencode.example.jsonc README.md "$STAGE/"
+          cp gateway.example.toml opencode.example.json start.sh README.md "$STAGE/"
+          chmod +x "$STAGE/start.sh" "$STAGE/${{ matrix.bin_name }}"
           tar -czf "dist/webbridge-${TAG}-${{ matrix.target }}.tar.gz" -C dist "webbridge-${TAG}-${{ matrix.target }}"
 
       - uses: actions/upload-artifact@v4

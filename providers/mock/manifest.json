@@ -9,8 +9,13 @@
   "allow_iframes": false,
   "attach_workers": false,
   "capabilities": {
-    "supports_attachments": false,
+    "supports_attachments": true,
+    "max_attachments_per_turn": 5,
+    "max_inline_chars": 800,
+    "max_turn_inline_chars": 1200,
     "supports_thinking_stream": false,
-    "preferred_input_mode": "cdp_insert_text"
+    "preferred_input_mode": "cdp_insert_text",
+    "file_input_selector": "#file-upload",
+    "attachment_ready_timeout_secs": 10
   }
 }

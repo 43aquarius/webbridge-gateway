@@ -14,6 +14,8 @@
     "max_inline_chars": 2500,
     "max_turn_inline_chars": 4500,
     "supports_thinking_stream": true,
-    "preferred_input_mode": "cdp_insert_text"
+    "preferred_input_mode": "cdp_insert_text",
+    "file_input_selector": "input[type=\"file\"]",
+    "attachment_ready_timeout_secs": 20
   }
 }

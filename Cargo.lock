@@ -505,6 +505,7 @@ dependencies = [
  "gateway-cdp",
  "gateway-core",
  "gateway-ingress",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

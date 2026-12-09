@@ -14,6 +14,7 @@ clap.workspace = true
 gateway-cdp = { path = "../gateway-cdp" }
 gateway-core = { path = "../gateway-core" }
 gateway-ingress = { path = "../gateway-ingress" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

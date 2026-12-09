@@ -1,4 +1,9 @@
-use crate::{capture_golden_fixture, check_auth_and_origin, extract_identity, replay::ManagedTurn, AppState};
+use crate::{
+    auxiliary::{detect_title_generation_request, generate_local_title},
+    capture_golden_fixture, check_auth_and_origin, extract_identity,
+    replay::ManagedTurn,
+    AppState,
+};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -23,6 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
+use tracing::info;
 use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
@@ -113,6 +119,24 @@ pub async fn chat_completions(
         Err(e) => return error_to_http_response(&e),
     };
 
+    // 后台标题生成/摘要辅助请求：绝不进入浏览器标签页，避免污染主会话上下文
+    if detect_title_generation_request(&canonical) {
+        let title = generate_local_title(&canonical);
+        info!(
+            request_id = %request_id,
+            model = %parsed.model,
+            title = %title,
+            "Short-circuited background title generation request locally"
+        );
+        return build_local_short_circuit_response(
+            request_id,
+            parsed.model,
+            title,
+            parsed.stream,
+            include_usage,
+        );
+    }
+
     let transport = state
         .transports
         .get(&canonical.model)
@@ -155,6 +179,102 @@ pub async fn chat_completions(
     } else {
         collect_non_streaming(managed, model_name).await
     }
+}
+
+fn build_local_short_circuit_response(
+    request_id: String,
+    model: String,
+    content: String,
+    stream: bool,
+    include_usage: bool,
+) -> Response {
+    let created = unix_now();
+    if !stream {
+        return Json(json!({
+            "id": request_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": content
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": content.chars().count(),
+                "total_tokens": content.chars().count()
+            }
+        }))
+        .into_response();
+    }
+
+    let (tx, out_rx) = mpsc::channel::<Result<Event, Infallible>>(8);
+    tokio::spawn(async move {
+        let init_chunk = json!({
+            "id": request_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": "" },
+                "finish_reason": null
+            }]
+        });
+        let _ = tx.send(Ok(Event::default().data(init_chunk.to_string()))).await;
+
+        let text_chunk = json!({
+            "id": request_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": { "content": content },
+                "finish_reason": null
+            }]
+        });
+        let _ = tx.send(Ok(Event::default().data(text_chunk.to_string()))).await;
+
+        let fin_chunk = json!({
+            "id": request_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }]
+        });
+        let _ = tx.send(Ok(Event::default().data(fin_chunk.to_string()))).await;
+
+        if include_usage {
+            let ct = content.chars().count();
+            let usage_chunk = json!({
+                "id": request_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": ct,
+                    "total_tokens": ct
+                }
+            });
+            let _ = tx.send(Ok(Event::default().data(usage_chunk.to_string()))).await;
+        }
+        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+    });
+
+    let stream: Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
+        Box::pin(ReceiverStream::new(out_rx));
+    Sse::new(stream).into_response()
 }
 
 async fn start_new_turn(
@@ -798,6 +918,7 @@ mod tests {
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::Request;
+    use futures_util::StreamExt;
     use gateway_core::{EventStream, ModelTransport, TokenAccuracy};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -894,6 +1015,82 @@ mod tests {
         }
 
         assert_eq!(dummy.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn background_title_request_short_circuits_without_touching_transport() {
+        let dummy = Arc::new(DummyTransport {
+            calls: AtomicUsize::new(0),
+        });
+        let mut transports: HashMap<String, Arc<dyn ModelTransport>> = HashMap::new();
+        transports.insert("web/mock".into(), dummy.clone());
+
+        let state = AppState {
+            config: IngressConfig::default(),
+            transports: Arc::new(transports),
+            default_model: "web/mock".into(),
+            turns: Arc::new(TurnManager::new(Duration::from_secs(60))),
+        };
+        let app = build_router(state);
+
+        // 1) 非流式标题请求
+        let body_non_stream = json!({
+            "model": "web/mock",
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": "You are a title generator. Generate a concise title <= 50 characters."},
+                {"role": "user", "content": "帮我修复 DeepSeek XHR 拦截问题"}
+            ]
+        })
+        .to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body_non_stream))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = collect_body_bytes(resp.into_body()).await;
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        let title = val.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap();
+        assert!(title.contains("DeepSeek"));
+
+        // 2) 流式标题请求
+        let body_stream = json!({
+            "model": "web/mock",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "Generate a short thread title (<= 50 characters)."},
+                {"role": "user", "content": "Add Yuanbao adapter"}
+            ]
+        })
+        .to_string();
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body_stream))
+            .unwrap();
+        let resp2 = app.clone().oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let sse_text = String::from_utf8(collect_body_bytes(resp2.into_body()).await).unwrap();
+        assert!(sse_text.contains("Add Yuanbao adapter"));
+        assert!(sse_text.contains("[DONE]"));
+
+        // 两次标题请求均未触发浏览器 Transport
+        assert_eq!(dummy.calls.load(Ordering::SeqCst), 0);
+    }
+
+    async fn collect_body_bytes(body: Body) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            if let Ok(b) = chunk {
+                out.extend_from_slice(&b);
+            }
+        }
+        out
     }
 
     #[tokio::test]

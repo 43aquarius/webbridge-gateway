@@ -13,3 +13,20 @@ window.__wbClickStop = function () {
   }
   return false;
 };
+
+window.__wbWaitAttachmentReady = function (filename) {
+  if (!window.__mockAttachmentReady) return false;
+  if (filename && window.__mockAttachmentName && window.__mockAttachmentName !== filename) {
+    return false;
+  }
+  return true;
+};
+
+window.__wbNewChat = function () {
+  const btn = document.getElementById('new-chat-btn');
+  if (btn) {
+    btn.click();
+    return true;
+  }
+  return false;
+};
