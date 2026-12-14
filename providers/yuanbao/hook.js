@@ -190,13 +190,18 @@
       return null;
     };
 
-    const origInputClick = HTMLInputElement.prototype.click;
-    HTMLInputElement.prototype.click = function () {
-      if (this && String(this.type || '').toLowerCase() === 'file') {
-        return;
-      }
-      return origInputClick.apply(this, arguments);
-    };
+    // Prefer browser-level CDP Page.setInterceptFileChooserDialog when scheduled by gateway;
+    // only suppress HTMLInputElement.prototype.click as a local fallback if invoked standalone.
+    const cdpIntercepted = Boolean(window.__WB_CDP_FILE_CHOOSER_INTERCEPTED__);
+    const origInputClick = cdpIntercepted ? null : HTMLInputElement.prototype.click;
+    if (!cdpIntercepted && origInputClick) {
+      HTMLInputElement.prototype.click = function () {
+        if (this && String(this.type || '').toLowerCase() === 'file') {
+          return;
+        }
+        return origInputClick.apply(this, arguments);
+      };
+    }
 
     try {
       const addBtn = findClickableByLabels(
@@ -228,7 +233,9 @@
       }
       return Boolean(document.querySelector('input[type="file"]'));
     } finally {
-      HTMLInputElement.prototype.click = origInputClick;
+      if (origInputClick) {
+        HTMLInputElement.prototype.click = origInputClick;
+      }
     }
   }
 

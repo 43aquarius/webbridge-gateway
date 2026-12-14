@@ -337,15 +337,19 @@ impl CdpSession {
     }
 
     /// 启用或关闭 CDP 系统文件选择器弹窗拦截
-    pub async fn set_intercept_file_chooser_dialog(&self, enabled: bool) {
-        if let Err(e) = self
+    pub async fn set_intercept_file_chooser_dialog(&self, enabled: bool) -> bool {
+        match self
             .call(
                 "Page.setInterceptFileChooserDialog",
                 json!({ "enabled": enabled }),
             )
             .await
         {
-            debug!("Page.setInterceptFileChooserDialog({enabled}) skipped: {e}");
+            Ok(_) => true,
+            Err(e) => {
+                debug!("Page.setInterceptFileChooserDialog({enabled}) skipped: {e}");
+                false
+            }
         }
     }
 
@@ -438,19 +442,26 @@ impl CdpSession {
         poll_timeout: Duration,
     ) -> Result<(), TransportError> {
         let _ = self.call("DOM.enable", json!({})).await?;
-        self.set_intercept_file_chooser_dialog(true).await;
+        let cdp_intercepted = self.set_intercept_file_chooser_dialog(true).await;
 
-        // 1) 调用可选的前置准备钩子（兼容同步与 Promise）
-        let prepare_js = r#"(async () => {
-            if (typeof window.__wbPrepareAttachmentInput === 'function') {
-                return Boolean(await window.__wbPrepareAttachmentInput());
-            }
-            if (typeof window.__wbEnsureFileInputMounted === 'function') {
-                return Boolean(await window.__wbEnsureFileInputMounted());
-            }
-            return true;
-        })()"#;
-        if let Err(e) = self.eval_in_context(None, prepare_js).await {
+        // 1) 调用可选的前置准备钩子（兼容同步与 Promise），通知页面已由 CDP 拦截系统文件选择器
+        let prepare_js = format!(
+            r#"(async () => {{
+            window.__WB_CDP_FILE_CHOOSER_INTERCEPTED__ = {cdp_intercepted};
+            try {{
+                if (typeof window.__wbPrepareAttachmentInput === 'function') {{
+                    return Boolean(await window.__wbPrepareAttachmentInput());
+                }}
+                if (typeof window.__wbEnsureFileInputMounted === 'function') {{
+                    return Boolean(await window.__wbEnsureFileInputMounted());
+                }}
+                return true;
+            }} finally {{
+                window.__WB_CDP_FILE_CHOOSER_INTERCEPTED__ = false;
+            }}
+        }})()"#
+        );
+        if let Err(e) = self.eval_in_context(None, &prepare_js).await {
             warn!("attachment prepare hook returned error (continuing with DOM poll): {e}");
         }
 

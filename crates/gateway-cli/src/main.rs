@@ -526,6 +526,17 @@ async fn run_probe_check(
                 }}
                 const fileSel = {file_sel_json};
                 const fileInputPresent = Boolean(document.querySelector(fileSel));
+                let newChatFound = isVis(document.getElementById('new-chat-btn'));
+                if (!newChatFound) {{
+                    for (const el of document.querySelectorAll('button, div[role="button"], a')) {{
+                        if (!isVis(el)) continue;
+                        const lb = (el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '').trim().toLowerCase();
+                        if (lb === '新建对话' || lb === '开启新对话' || lb === '新对话' || lb === 'new chat') {{
+                            newChatFound = true;
+                            break;
+                        }}
+                    }}
+                }}
                 const loginUrlPattern = /\/(sign_in|signin|login|passport|auth)(\/|\?|$)/i.test(href);
                 const loginTextHint = !editorFound && /(登录|扫码登录|手机号登录|sign in|log in)/i.test(bodyText);
                 return {{
@@ -534,6 +545,7 @@ async fn run_probe_check(
                     editor_found: editorFound,
                     send_button_found: sendFound,
                     file_input_present: fileInputPresent,
+                    new_chat_button_found: newChatFound,
                     hooks: {{
                         focus: typeof window.__wbFocusInput === 'function',
                         submit: typeof window.__wbSubmitInput === 'function',
@@ -566,6 +578,10 @@ async fn run_probe_check(
                     .get("file_input_present")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let new_chat_btn = val
+                    .get("new_chat_button_found")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let hooks_ready = val
                     .pointer("/hooks/focus")
                     .and_then(Value::as_bool)
@@ -579,7 +595,7 @@ async fn run_probe_check(
                     "OK"
                 };
                 println!(
-                    "[{status}] Provider `{pid}` | url={href} | editor={editor} | send_btn={send_btn} | file_input={file_input} | hooks_injected={hooks_ready}"
+                    "[{status}] Provider `{pid}` | url={href} | editor={editor} | send_btn={send_btn} | file_input={file_input} | new_chat_btn={new_chat_btn} | hooks_injected={hooks_ready}"
                 );
             }
             Err(e) => {

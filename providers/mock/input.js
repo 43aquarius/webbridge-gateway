@@ -10,14 +10,15 @@
         if (e.isComposing || e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
           return;
         }
-        const ta = document.getElementById('chat-input');
+        const ta = document.getElementById('chat-input') || document.querySelector('textarea');
         if (!ta) return;
         setTimeout(() => {
-          if (String(ta.value || '').trim().length > 0) {
+          const cur = document.getElementById('chat-input') || document.querySelector('textarea') || ta;
+          if (String(cur.value || '').trim().length > 0) {
             const btn = document.getElementById('send-btn');
             if (btn) btn.click();
           }
-        }, 100);
+        }, 120);
       },
       true
     );
