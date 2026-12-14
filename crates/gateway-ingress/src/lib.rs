@@ -1,7 +1,10 @@
+pub mod anthropic_messages;
 pub mod auxiliary;
 pub mod openai_chat;
+pub mod openai_responses;
 pub mod replay;
 
+use async_trait::async_trait;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -10,12 +13,19 @@ use axum::{
     Json, Router,
 };
 use gateway_core::{DisconnectPolicy, ModelTransport, RequestIdentity};
+use gateway_scheduler::StabilityScheduler;
+use gateway_session::SessionStore;
 use replay::TurnManager;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[async_trait]
+pub trait ProviderReloader: Send + Sync {
+    async fn reload_all(&self) -> Result<Vec<String>, String>;
+}
 
 #[derive(Clone)]
 pub struct IngressConfig {
@@ -49,14 +59,34 @@ pub struct AppState {
     pub transports: Arc<HashMap<String, Arc<dyn ModelTransport>>>,
     pub default_model: String,
     pub turns: Arc<TurnManager>,
+    pub scheduler: Arc<StabilityScheduler>,
+    pub store: Option<Arc<SessionStore>>,
+    pub reloader: Option<Arc<dyn ProviderReloader>>,
 }
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/models", get(list_models))
+        // Phase 1: OpenCode (OpenAI Chat Completions)
         .route("/v1/chat/completions", post(openai_chat::chat_completions))
+        // Phase 4: Codex CLI / App (OpenAI Responses)
+        .route("/v1/responses", post(openai_responses::create_response))
+        .route(
+            "/v1/responses/{id}/cancel",
+            post(openai_responses::cancel_response),
+        )
+        // Phase 5: Claude Code (Anthropic Messages)
+        .route("/v1/messages", post(anthropic_messages::create_message))
+        .route(
+            "/v1/messages/count_tokens",
+            post(anthropic_messages::count_tokens),
+        )
+        // Admin & Human-in-the-Loop control endpoints
         .route("/admin/health", get(admin_health))
+        .route("/admin/status", get(admin_status))
         .route("/admin/requests/{id}/cancel", post(admin_cancel_request))
+        .route("/admin/providers/{id}/resume", post(admin_resume_provider))
+        .route("/admin/providers/reload", post(admin_reload_providers))
         .with_state(state)
 }
 
@@ -82,7 +112,14 @@ pub(crate) fn check_auth_and_origin(
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim);
+        .map(str::trim)
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+        })
+        .filter(|s| !s.is_empty());
 
     if let Some(expected) = &config.expected_bearer_token {
         if !expected.is_empty() && provided != Some(expected.as_str()) {
@@ -92,7 +129,7 @@ pub(crate) fn check_auth_and_origin(
                 Json(json!({
                     "error": {
                         "type": "authentication_error",
-                        "message": "invalid or missing Bearer token"
+                        "message": "invalid or missing Bearer / x-api-key token"
                     }
                 })),
             )
@@ -221,8 +258,27 @@ async fn admin_health(State(state): State<AppState>, headers: HeaderMap) -> Resp
     Json(json!({
         "status": "ok",
         "models": state.transports.keys().collect::<Vec<_>>(),
+        "protocols": ["openai_chat", "openai_responses", "anthropic_messages"],
         "active_turns": active_turns,
         "disconnect_policy": state.config.disconnect_policy
+    }))
+    .into_response()
+}
+
+async fn admin_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth_and_origin(&headers, &state.config) {
+        return resp;
+    }
+    let providers = state.scheduler.status_snapshot().await;
+    let active_turns = state.turns.active_count().await;
+    let audit_rows = state.store.as_ref().map(|s| s.audit_row_count()).unwrap_or(0);
+    let snapshot_mode = state.store.as_ref().map(|s| s.snapshot_mode());
+    Json(json!({
+        "status": "ok",
+        "active_turns": active_turns,
+        "audit_rows": audit_rows,
+        "snapshot_mode": snapshot_mode,
+        "providers": providers
     }))
     .into_response()
 }
@@ -243,5 +299,47 @@ async fn admin_cancel_request(
             Json(json!({ "error": { "type": "not_found_error", "message": "request not active" } })),
         )
             .into_response()
+    }
+}
+
+async fn admin_resume_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_auth_and_origin(&headers, &state.config) {
+        return resp;
+    }
+    let resumed = state.scheduler.resume_provider(&id).await
+        || state.scheduler.resume_provider(&format!("web:{id}")).await;
+    if resumed {
+        Json(json!({ "status": "resumed", "provider": id })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "type": "not_found_error", "message": "provider not tracked or not paused" } })),
+        )
+            .into_response()
+    }
+}
+
+async fn admin_reload_providers(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth_and_origin(&headers, &state.config) {
+        return resp;
+    }
+    let Some(reloader) = &state.reloader else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": { "type": "not_supported", "message": "provider reloader not configured" } })),
+        )
+            .into_response();
+    };
+    match reloader.reload_all().await {
+        Ok(reloaded) => Json(json!({ "status": "reloaded", "providers": reloaded })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": { "type": "reload_error", "message": e } })),
+        )
+            .into_response(),
     }
 }

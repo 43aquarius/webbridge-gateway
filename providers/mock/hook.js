@@ -1,3 +1,5 @@
+// Execution Context: MAIN world (page JavaScript context).
+// Responsibilities: intercept window.fetch SSE streams from local mock_web_server.
 (function () {
   if (window.__wbMockHookInstalled) return;
   window.__wbMockHookInstalled = true;

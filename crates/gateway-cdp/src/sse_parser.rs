@@ -291,10 +291,31 @@ impl YuanbaoSseParser {
                 if let Some(contents) = obj.get("contents").and_then(Value::as_array) {
                     for item in contents {
                         if item.get("type").and_then(Value::as_str) == Some("text") {
-                            if let Some(msg) = item.get("msg").and_then(Value::as_str) {
-                                if !msg.is_empty() && !is_yuanbao_control_line(msg.trim()) {
-                                    out.push(ParsedSseEvent::Thinking(msg.to_string()));
-                                }
+                            let msg = item
+                                .get("msg")
+                                .or_else(|| item.get("content"))
+                                .or_else(|| item.get("text"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !msg.is_empty() && !is_yuanbao_control_line(msg.trim()) {
+                                out.push(ParsedSseEvent::Thinking(msg.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            "deepSearchAgent" => {
+                if let Some(contents) = obj.get("contents").and_then(Value::as_array) {
+                    for item in contents {
+                        if item.get("type").and_then(Value::as_str) == Some("text") {
+                            let msg = item
+                                .get("msg")
+                                .or_else(|| item.get("content"))
+                                .or_else(|| item.get("text"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !msg.is_empty() && !is_yuanbao_control_line(msg.trim()) {
+                                out.push(ParsedSseEvent::Text(msg.to_string()));
                             }
                         }
                     }
@@ -428,5 +449,27 @@ mod tests {
             r#"data: {"type":"meta","modelErrorCode":1004,"modelErrorMsg":"rate limit exceeded"}"#,
         );
         assert_eq!(evs, vec![ParsedSseEvent::Error("rate limit exceeded".into())]);
+    }
+
+    #[test]
+    fn yuanbao_parses_deepsearch_agent_text_blocks() {
+        let mut p = YuanbaoSseParser::default();
+        let lines = [
+            r#"data: {"type":"deepSearchAgent","contents":[{"type":"step","msg":"ignore"},{"type":"text","msg":"元宝深度检索正文。"}]}"#,
+            r#"data: {"type":"deepSearchAgent","contents":[{"type":"text","content":"补充内容"}]}"#,
+            r#"data: [DONE]"#,
+        ];
+        let mut events = Vec::new();
+        for l in lines {
+            events.extend(p.push_line(l));
+        }
+        assert_eq!(
+            events,
+            vec![
+                ParsedSseEvent::Text("元宝深度检索正文。".into()),
+                ParsedSseEvent::Text("补充内容".into()),
+                ParsedSseEvent::Done,
+            ]
+        );
     }
 }

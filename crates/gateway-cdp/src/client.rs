@@ -16,6 +16,8 @@ pub struct CdpTargetInfo {
     #[serde(rename = "type")]
     pub target_type: String,
     pub url: String,
+    #[serde(default)]
+    pub title: String,
     #[serde(rename = "webSocketDebuggerUrl")]
     pub ws_url: Option<String>,
 }
@@ -42,15 +44,14 @@ pub struct CdpSession {
 }
 
 impl CdpSession {
-    /// 从本地调试端口查找匹配 URL 的页面 Target；若不存在则自动通过 CDP 打开新标签页
-    pub async fn discover_or_open_target(
-        debug_base_url: &str,
-        home_url: &str,
-        url_patterns: &[String],
-    ) -> Result<CdpTargetInfo, TransportError> {
+    /// 获取当前调试浏览器中所有 Target 列表
+    pub async fn list_targets(debug_base_url: &str) -> Result<Vec<CdpTargetInfo>, TransportError> {
         let base = debug_base_url.trim_end_matches('/');
         let list_url = format!("{base}/json/list");
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| TransportError::Fatal(format!("failed to build HTTP client: {e}")))?;
         let targets: Vec<CdpTargetInfo> = client
             .get(&list_url)
             .send()
@@ -59,6 +60,38 @@ impl CdpSession {
             .json()
             .await
             .map_err(|e| TransportError::Fatal(format!("invalid CDP /json/list JSON: {e}")))?;
+        Ok(targets)
+    }
+
+    /// 检查指定 target_id 是否仍在 /json/list 中存活
+    pub async fn is_target_listed(debug_base_url: &str, target_id: &str) -> bool {
+        match Self::list_targets(debug_base_url).await {
+            Ok(targets) => targets
+                .iter()
+                .any(|t| t.id == target_id && t.target_type == "page" && t.ws_url.is_some()),
+            Err(_) => false,
+        }
+    }
+
+    /// 从本地调试端口查找匹配 URL 的页面 Target；若不存在则自动通过 CDP 打开新标签页
+    pub async fn discover_or_open_target(
+        debug_base_url: &str,
+        home_url: &str,
+        url_patterns: &[String],
+    ) -> Result<CdpTargetInfo, TransportError> {
+        Self::discover_or_open_target_with_preference(debug_base_url, home_url, url_patterns, None)
+            .await
+    }
+
+    /// 支持优先复用指定 target_id；若同源存在多个标签页，按活跃顺序优先复用一个并输出告警
+    pub async fn discover_or_open_target_with_preference(
+        debug_base_url: &str,
+        home_url: &str,
+        url_patterns: &[String],
+        preferred_target_id: Option<&str>,
+    ) -> Result<CdpTargetInfo, TransportError> {
+        let base = debug_base_url.trim_end_matches('/');
+        let targets = Self::list_targets(debug_base_url).await?;
 
         let host_part = home_url
             .trim_start_matches("https://")
@@ -67,28 +100,76 @@ impl CdpSession {
             .next()
             .unwrap_or(home_url);
 
-        if let Some(found) = targets.into_iter().find(|t| {
-            t.target_type == "page"
-                && t.ws_url.is_some()
-                && (t.url.contains(host_part)
-                    || url_patterns.iter().any(|pat| {
-                        let prefix = pat.trim_end_matches('*');
-                        !prefix.is_empty() && t.url.starts_with(prefix)
-                    }))
-        }) {
-            return Ok(found);
+        let matching: Vec<CdpTargetInfo> = targets
+            .into_iter()
+            .filter(|t| {
+                t.target_type == "page"
+                    && t.ws_url.is_some()
+                    && (t.url.contains(host_part)
+                        || url_patterns.iter().any(|pat| {
+                            let prefix = pat.trim_end_matches('*');
+                            !prefix.is_empty() && t.url.starts_with(prefix)
+                        }))
+            })
+            .collect();
+
+        if !matching.is_empty() {
+            if let Some(pref_id) = preferred_target_id {
+                if let Some(found) = matching.iter().find(|t| t.id == pref_id) {
+                    return Ok(found.clone());
+                }
+            }
+            if matching.len() > 1 {
+                warn!(
+                    home_url,
+                    count = matching.len(),
+                    selected_id = %matching[0].id,
+                    "Multiple tabs matched the same origin; pinning to most recently active tab to prevent cross-talk"
+                );
+            }
+            return Ok(matching.into_iter().next().unwrap());
         }
 
-        info!(home_url, debug_base_url, "No matching tab found; opening new browser tab via CDP");
+        info!(
+            home_url,
+            debug_base_url,
+            "No matching tab found; opening new browser tab via CDP"
+        );
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| TransportError::Fatal(format!("failed to build HTTP client: {e}")))?;
         let new_url = format!("{base}/json/new?{home_url}");
         let resp = client.put(&new_url).send().await;
         let resp = match resp {
             Ok(r) if r.status().is_success() => r,
-            _ => client
-                .get(&new_url)
-                .send()
-                .await
-                .map_err(|e| TransportError::Fatal(format!("failed to open new tab {new_url}: {e}")))?,
+            _ => client.get(&new_url).send().await.map_err(|e| {
+                TransportError::Fatal(format!("failed to open new tab {new_url}: {e}"))
+            })?,
+        };
+        let created: CdpTargetInfo = resp.json().await.map_err(|e| {
+            TransportError::Fatal(format!("invalid CDP /json/new response for {home_url}: {e}"))
+        })?;
+        Ok(created)
+    }
+
+    /// 显式打开一个全新的浏览器标签页（用于多会话并发隔离，不抢占已有会话标签页）
+    pub async fn open_new_tab(
+        debug_base_url: &str,
+        home_url: &str,
+    ) -> Result<CdpTargetInfo, TransportError> {
+        let base = debug_base_url.trim_end_matches('/');
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| TransportError::Fatal(format!("failed to build HTTP client: {e}")))?;
+        let new_url = format!("{base}/json/new?{home_url}");
+        let resp = client.put(&new_url).send().await;
+        let resp = match resp {
+            Ok(r) if r.status().is_success() => r,
+            _ => client.get(&new_url).send().await.map_err(|e| {
+                TransportError::Fatal(format!("failed to open new tab {new_url}: {e}"))
+            })?,
         };
         let created: CdpTargetInfo = resp.json().await.map_err(|e| {
             TransportError::Fatal(format!("invalid CDP /json/new response for {home_url}: {e}"))
@@ -165,6 +246,16 @@ impl CdpSession {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, TransportError> {
+        self.call_with_timeout(method, params, Duration::from_secs(15))
+            .await
+    }
+
+    pub async fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, TransportError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -177,7 +268,7 @@ impl CdpSession {
             .await
             .map_err(|_| TransportError::StreamInterrupted("CDP writer closed".into()))?;
 
-        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(TransportError::StreamInterrupted(
                 "CDP response channel dropped".into(),
@@ -189,6 +280,19 @@ impl CdpSession {
                 )))
             }
         }
+    }
+
+    /// 轻量健康探活：验证当前 CDP WebSocket 与主 Frame JS 引擎响应正常
+    pub async fn is_alive(&self) -> bool {
+        let params = json!({
+            "expression": "1 + 1",
+            "returnByValue": true
+        });
+        matches!(
+            self.call_with_timeout("Runtime.evaluate", params, Duration::from_secs(2))
+                .await,
+            Ok(v) if v.pointer("/result/value").and_then(Value::as_i64) == Some(2)
+        )
     }
 
     pub async fn wait_document_ready(
@@ -228,7 +332,21 @@ impl CdpSession {
     pub async fn navigate(&self, url: &str) -> Result<(), TransportError> {
         let _ = self.call("Page.navigate", json!({ "url": url })).await?;
         tokio::time::sleep(Duration::from_millis(400)).await;
-        self.wait_document_ready(Some(url), Duration::from_secs(10)).await
+        self.wait_document_ready(Some(url), Duration::from_secs(10))
+            .await
+    }
+
+    /// 启用或关闭 CDP 系统文件选择器弹窗拦截
+    pub async fn set_intercept_file_chooser_dialog(&self, enabled: bool) {
+        if let Err(e) = self
+            .call(
+                "Page.setInterceptFileChooserDialog",
+                json!({ "enabled": enabled }),
+            )
+            .await
+        {
+            debug!("Page.setInterceptFileChooserDialog({enabled}) skipped: {e}");
+        }
     }
 
     /// 获取主 Frame ID，仅在主 Frame 上创建独立隔离世界，并按精确 executionContextId 绑定 __wbEmit
@@ -244,7 +362,9 @@ impl CdpSession {
         let root_frame_id = tree
             .pointer("/frameTree/frame/id")
             .and_then(Value::as_str)
-            .ok_or_else(|| TransportError::Fatal("missing root frame id in Page.getFrameTree".into()))?
+            .ok_or_else(|| {
+                TransportError::Fatal("missing root frame id in Page.getFrameTree".into())
+            })?
             .to_string();
 
         let world = self
@@ -262,7 +382,9 @@ impl CdpSession {
             .get("executionContextId")
             .and_then(Value::as_i64)
             .ok_or_else(|| {
-                TransportError::Fatal("missing executionContextId from Page.createIsolatedWorld".into())
+                TransportError::Fatal(
+                    "missing executionContextId from Page.createIsolatedWorld".into(),
+                )
             })?;
 
         self.call(
@@ -292,56 +414,107 @@ impl CdpSession {
         }
         let res = self.call("Runtime.evaluate", params).await?;
         if let Some(exc) = res.get("exceptionDetails") {
-            return Err(TransportError::Fatal(format!("JS evaluation exception: {exc}")));
+            return Err(TransportError::Fatal(format!(
+                "JS evaluation exception: {exc}"
+            )));
         }
         Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
     }
 
-    /// 通过 CDP DOM.setFileInputFiles 向网页文件上传控件注入本地文件
+    /// 通过 CDP DOM.setFileInputFiles 向网页文件上传控件注入本地文件（带前置挂载钩子、弹窗拦截与短轮询重试）
     pub async fn set_file_input_files(
         &self,
         selector: &str,
         files: &[String],
     ) -> Result<(), TransportError> {
-        let _ = self.call("DOM.enable", json!({})).await?;
-        let doc = self
-            .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
-            .await?;
-        let root_node_id = doc
-            .pointer("/root/nodeId")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| TransportError::Fatal("missing root nodeId in DOM.getDocument".into()))?;
+        self.wait_and_set_file_input_files(selector, files, Duration::from_millis(2000))
+            .await
+    }
 
-        let found = self
-            .call(
-                "DOM.querySelector",
-                json!({
-                    "nodeId": root_node_id,
-                    "selector": selector
-                }),
-            )
-            .await?;
-        let node_id = found.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
-        if node_id == 0 {
+    pub async fn wait_and_set_file_input_files(
+        &self,
+        selector: &str,
+        files: &[String],
+        poll_timeout: Duration,
+    ) -> Result<(), TransportError> {
+        let _ = self.call("DOM.enable", json!({})).await?;
+        self.set_intercept_file_chooser_dialog(true).await;
+
+        // 1) 调用可选的前置准备钩子（兼容同步与 Promise）
+        let prepare_js = r#"(async () => {
+            if (typeof window.__wbPrepareAttachmentInput === 'function') {
+                return Boolean(await window.__wbPrepareAttachmentInput());
+            }
+            if (typeof window.__wbEnsureFileInputMounted === 'function') {
+                return Boolean(await window.__wbEnsureFileInputMounted());
+            }
+            return true;
+        })()"#;
+        if let Err(e) = self.eval_in_context(None, prepare_js).await {
+            warn!("attachment prepare hook returned error (continuing with DOM poll): {e}");
+        }
+
+        // 2) 短轮询 DOM.querySelector，兼容 SPA 异步挂载 <input type="file">
+        let deadline = tokio::time::Instant::now() + poll_timeout;
+        let mut found_node_id: i64 = 0;
+
+        loop {
+            if let Ok(doc) = self
+                .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
+                .await
+            {
+                if let Some(root_node_id) = doc.pointer("/root/nodeId").and_then(Value::as_i64) {
+                    if let Ok(found) = self
+                        .call(
+                            "DOM.querySelector",
+                            json!({
+                                "nodeId": root_node_id,
+                                "selector": selector
+                            }),
+                        )
+                        .await
+                    {
+                        let node_id = found.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
+                        if node_id != 0 {
+                            found_node_id = node_id;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        if found_node_id == 0 {
+            self.set_intercept_file_chooser_dialog(false).await;
             return Err(TransportError::ContextOverflow(format!(
-                "file upload input `{selector}` not found on page"
+                "file upload input `{selector}` not found on page after {}ms",
+                poll_timeout.as_millis()
             )));
         }
 
-        self.call(
-            "DOM.setFileInputFiles",
-            json!({
-                "nodeId": node_id,
-                "files": files
-            }),
-        )
-        .await?;
+        let set_res = self
+            .call(
+                "DOM.setFileInputFiles",
+                json!({
+                    "nodeId": found_node_id,
+                    "files": files
+                }),
+            )
+            .await;
+        self.set_intercept_file_chooser_dialog(false).await;
+        set_res?;
         Ok(())
     }
 
     /// 优先使用 CDP Input.insertText + 真实 Enter 键发送文本
     pub async fn insert_text_and_enter(&self, text: &str) -> Result<(), TransportError> {
-        self.call("Input.insertText", json!({ "text": text })).await?;
+        self.call("Input.insertText", json!({ "text": text }))
+            .await?;
         self.call(
             "Input.dispatchKeyEvent",
             json!({

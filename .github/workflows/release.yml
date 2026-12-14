@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.1.3)"
         required: true
-        default: "v0.2.0"
+        default: "v0.1.3"
 
 permissions:
   contents: write
@@ -22,6 +22,25 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Validate provider scripts (UTF-8 no-BOM & JS syntax)
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import sys
+          bom_files = []
+          for p in sorted(Path("providers").rglob("*")):
+              if p.is_file() and p.suffix in {".js", ".json"}:
+                  raw = p.read_bytes()
+                  if raw.startswith(b"\xef\xbb\xbf"):
+                      bom_files.append(str(p))
+          if bom_files:
+              print("UTF-8 BOM detected in:", bom_files, file=sys.stderr)
+              sys.exit(1)
+          print("All provider JS/JSON files are UTF-8 without BOM.")
+          EOF
+          for f in providers/*/*.js; do
+            node -c "$f"
+          done
       - name: Run workspace tests
         run: cargo test --workspace
 
@@ -66,6 +85,7 @@ jobs:
           Copy-Item -Recurse "providers" "$stage/providers"
           Copy-Item "gateway.example.toml" "$stage/"
           Copy-Item "opencode.example.json" "$stage/"
+          Copy-Item "codex.example.toml" "$stage/"
           Copy-Item "start.bat" "$stage/"
           Copy-Item "README.md" "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/webbridge-$tag-${{ matrix.target }}.zip" -Force
@@ -79,7 +99,7 @@ jobs:
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$STAGE/"
           cp -r providers "$STAGE/providers"
-          cp gateway.example.toml opencode.example.json start.sh README.md "$STAGE/"
+          cp gateway.example.toml opencode.example.json codex.example.toml start.sh README.md "$STAGE/"
           chmod +x "$STAGE/start.sh" "$STAGE/${{ matrix.bin_name }}"
           tar -czf "dist/webbridge-${TAG}-${{ matrix.target }}.tar.gz" -C dist "webbridge-${TAG}-${{ matrix.target }}"
 

@@ -1,6 +1,31 @@
+// Execution Context: injected alongside hook.js in the page DOM world (compatible with isolated world).
+// Responsibilities: DOM focus, popup dismissal, capture-phase Enter fallback, explicit submit,
+// attachment readiness detection, and new-chat readiness checks.
+// Do NOT place fetch/XMLHttpRequest or native DOM prototype overrides here; keep them in hook.js (MAIN world).
 (function () {
   function isVisible(el) {
     return !!(el && el.offsetWidth > 0 && el.offsetHeight > 0);
+  }
+
+  function findEditor() {
+    const selectors = [
+      '.ql-editor[contenteditable="true"]',
+      'div[contenteditable="true"]',
+      'textarea',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (isVisible(el)) return el;
+    }
+    return null;
+  }
+
+  function getEditorText(editor) {
+    if (!editor) return '';
+    if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+      return String(editor.value || '').trim();
+    }
+    return String(editor.innerText || editor.textContent || '').trim();
   }
 
   function dismissGuidePopups() {
@@ -43,39 +68,70 @@
     return false;
   }
 
-  function attachEnterFallback(editor) {
-    if (!editor || editor.__wbEnterFallbackAttached) return;
-    editor.__wbEnterFallbackAttached = true;
-    editor.addEventListener('keydown', (e) => {
-      if (e.isComposing || e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
-        return;
-      }
-      setTimeout(() => {
-        const remaining = (editor.innerText || editor.textContent || '').trim();
-        if (remaining.length > 0) {
-          clickSendButton();
+  // Capture-phase Enter fallback on document so Quill (.ql-editor) bubble handlers cannot swallow it.
+  function attachEnterFallback() {
+    if (window.__wbYuanbaoEnterFallbackAttached) return;
+    window.__wbYuanbaoEnterFallbackAttached = true;
+    document.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.isComposing || e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
+          return;
         }
-      }, 120);
-    });
+        const editor = findEditor();
+        if (!editor) return;
+        const active = document.activeElement;
+        if (active && active !== editor && !editor.contains(active)) {
+          return;
+        }
+        setTimeout(() => {
+          const remaining = getEditorText(findEditor() || editor);
+          if (remaining.length > 0) {
+            clickSendButton();
+          }
+        }, 120);
+      },
+      true
+    );
   }
 
   window.__wbFocusInput = function () {
     dismissGuidePopups();
-    const selectors = [
-      '.ql-editor[contenteditable="true"]',
-      'div[contenteditable="true"]',
-      'textarea',
-    ];
-    for (const sel of selectors) {
-      const el = document.querySelector(sel);
-      if (isVisible(el)) {
-        el.scrollIntoView({ block: 'center', behavior: 'instant' });
-        el.focus();
-        attachEnterFallback(el);
-        return true;
+    const el = findEditor();
+    if (!el) return false;
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    el.focus();
+    attachEnterFallback();
+    return true;
+  };
+
+  window.__wbSubmitInput = function () {
+    return clickSendButton();
+  };
+
+  window.__wbIsInputEmpty = function () {
+    const el = findEditor();
+    if (!el) return true;
+    return getEditorText(el).length === 0;
+  };
+
+  window.__wbIsChatReady = function () {
+    const el = findEditor();
+    return Boolean(el && isVisible(el));
+  };
+
+  window.__wbPrepareAttachmentInput = async function () {
+    if (document.querySelector('input[type="file"]')) {
+      return true;
+    }
+    if (typeof window.__wbEnsureFileInputMounted === 'function') {
+      try {
+        return Boolean(await window.__wbEnsureFileInputMounted());
+      } catch (_) {
+        return Boolean(document.querySelector('input[type="file"]'));
       }
     }
-    return false;
+    return Boolean(document.querySelector('input[type="file"]'));
   };
 
   window.__wbClickStop = function () {
@@ -107,9 +163,15 @@
     const bodyText = (document.body && document.body.innerText) || '';
     const hasLoading = /上传中|解析中|读取中|uploading|parsing/i.test(bodyText);
     if (hasLoading) return false;
-    if (filename && bodyText.includes(filename)) return true;
+
+    const rawName = String(filename || '').trim();
+    const stemName = rawName.replace(/\.[^./\\]+$/, '');
+    if (rawName && (bodyText.includes(rawName) || (stemName && bodyText.includes(stemName)))) {
+      return true;
+    }
+
     const chips = document.querySelectorAll(
-      '[class*="FileCard"], [class*="Attachment"], [class*="upload-file"], [class*="file-item"]'
+      '[class*="FileList_inputFileListItem"], [class*="FileCard"], [class*="Attachment"], [class*="upload-file"], [class*="file-item"]'
     );
     return chips.length > 0;
   };

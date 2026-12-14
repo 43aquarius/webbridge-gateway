@@ -1,0 +1,11 @@
+# Codex CLI / Codex App 本地接入示例（合并到 ~/.codex/config.toml）
+# 启动网关前请先设置环境变量 WEBBRIDGE_TOKEN=dev-local-token
+
+model_provider = "webbridge"
+model = "web/deepseek"
+
+[model_providers.webbridge]
+name = "WebBridge Local Gateway"
+base_url = "http://127.0.0.1:18789/v1"
+env_key = "WEBBRIDGE_TOKEN"
+wire_api = "responses"

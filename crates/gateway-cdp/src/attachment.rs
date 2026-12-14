@@ -121,7 +121,9 @@ mod tests {
             supports_thinking_stream: true,
             preferred_input_mode: "cdp_insert_text".into(),
             file_input_selector: Some("input[type=\"file\"]".into()),
+            send_button_selector: None,
             attachment_ready_timeout_secs: 15,
+            new_chat_ready_timeout_ms: 3000,
         }
     }
 

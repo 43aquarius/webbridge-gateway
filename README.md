@@ -1,73 +1,115 @@
 # WebBridge Gateway
 
-将免费的 AI 网页版（已内置 **DeepSeek 网页版** 与 **腾讯元宝网页版**，支持插件扩展）桥接为标准本地 OpenAI 接口，让 **OpenCode** 直接复用网页版账号进行对话、工具调用与代码编辑，**零 API Token 费用**。
+将 AI 网页版（内置 **DeepSeek 网页版**、**腾讯元宝网页版** 与本地 **Mock 靶场**，支持自定义插件热重载）桥接为标准本地 LLM API，让 **OpenCode**、**Codex CLI / App**、**Claude Code** 直接复用网页版登录会话进行对话、工具调用与代码编辑，**零 API Token 费用**。
 
 核心特性：
-- **一键多平台路由**：通过 `start.bat` / `start.sh` 或 `webbridge up` 共用同一个调试浏览器（默认 `9222` 端口与持久化登录目录），按模型名自动打开并路由到 DeepSeek / 腾讯元宝各自独立标签页。
-- **后台标题请求本地短路**：自动拦截 OpenCode 后台标题生成请求并在本地返回，绝不污染网页 AI 主会话上下文；切换 `session_id` 时自动开启新对话并重注上下文。
-- **超长上下文自动转文件上传**：当 OpenCode 携带大量工具定义超过网页输入框字数上限时，自动将上下文写成临时 `.md` 文件并通过 CDP 上传至页面附件控件，就绪后再发送本轮简短指令。
+- **三协议统一接入**：同时提供 `/v1/chat/completions`（OpenCode）、`/v1/responses` + `/v1/responses/{id}/cancel`（Codex CLI/App，`previous_response_id` 快照续接）、`/v1/messages` + `/v1/messages/count_tokens`（Claude Code，支持 `thinking` / `tool_use` / `x-api-key`）。
+- **多会话并发标签页池 & 一键启动**：通过 `start.bat` / `start.sh` 或 `webbridge up` 共用同一个本地调试浏览器（默认 `9222` 端口与持久化登录目录），按 `(session_id, agent_id)` 隔离并发标签页，缓存标签页失活自动重建。
+- **稳态调度、限流熔断与人工接管**：内置全局/单站点并发信号量、冷却抖动、三态熔断器，遇到验证码或登录过期立即暂停并等待人工在浏览器中处理，绝不做反检测绕过或验证码自动破解；处理完成后调用 `POST /admin/providers/{id}/resume` 恢复。
+- **后台标题本地短路 & 超长上下文自动脱敏转附件**：自动拦截后台标题生成请求，绝不污染主会话；超长 Prompt 自动脱敏 API Key/Token 并通过 CDP 上传为附件，就绪后再发送本轮指令。
+- **脱敏审计 & 默认无明文落盘**：SQLite WAL 仅记录脱敏元数据与耗时指标，默认 `snapshot_mode = "memory_only"` 与 `allow_cross_vendor_fallback = false`。
 
 ## 一、下载 Release 开箱即用（Windows，无需安装 Rust）
 
 ### 第 1 步：下载并解压
 
-1. 从仓库右侧 **Releases** 页面下载 Windows 压缩包（例如 `webbridge-v0.2.0-x86_64-pc-windows-msvc.zip`）。
+1. 从仓库右侧 **Releases** 页面下载 Windows 压缩包（例如 `webbridge-v0.1.3-x86_64-pc-windows-msvc.zip`）。
 2. 解压到任意英文路径（例如 `D:\webbridge\`），目录内包含：
    - `webbridge.exe`（主程序）
-   - `start.bat`（统一一键启动脚本）
-   - `providers\`（`deepseek`、`yuanbao`、`mock` 网页适配插件，**不要删除或挪走**）
+   - `start.bat`（一键启动脚本）
+   - `providers\`（`deepseek`、`yuanbao`、`mock` 适配插件与 `_template` 模板，**不要删除或挪走**）
    - `gateway.example.toml`（默认网关配置，如存在 `gateway.toml` 则优先读取 `gateway.toml`）
-   - `opencode.example.json`（OpenCode 正式 Schema 配置示例）
+   - `opencode.example.json`（OpenCode 配置示例）
+   - `codex.example.toml`（Codex CLI / App 配置示例）
 
-### 第 2 步：配置 OpenCode（只需做一次）
+### 第 2 步：设置本地访问口令（只需做一次）
 
-1. 打开 `%USERPROFILE%\.config\opencode\`（若文件夹不存在则新建）。
-2. **重要提示**：如果该目录下**已经存在 `opencode.json`**，请直接把 `opencode.example.json` 里的 `"provider": { "webbridge": { ... } }` 合并进 **`opencode.json`**，**不要**另外新建 `opencode.jsonc`（OpenCode 优先读取 `opencode.json`，同时存在时新建的 `opencode.jsonc` 会被忽略）。如果目录下还没有任何配置文件，直接将 `opencode.example.json` 复制并重命名为 `opencode.json` 即可。
-3. 在 PowerShell 中设置本地访问口令（默认与 `start.bat` 一致）：
+在 PowerShell 中设置本地访问口令（默认与 `start.bat` 一致）：
 
 ```powershell
 [System.Environment]::SetEnvironmentVariable("WEBBRIDGE_TOKEN", "dev-local-token", "User")
 ```
 
-4. **完全关闭并重启 OpenCode**，输入 `/models` 即可看到：
-   - `DeepSeek Web (via WebBridge)`（`web/deepseek`）
-   - `Tencent Yuanbao Web (via WebBridge)`（`web/yuanbao`）
-   - `Mock Web Target (Local Test)`（`web/mock`）
+### 第 3 步：配置你的编码代理客户端（任选或同时配置）
 
-### 第 3 步：双击 `start.bat` 一键启动
+#### 1) OpenCode（`/v1/chat/completions`）
 
-1. 直接双击解压目录中的 **`start.bat`**（等价于运行 `webbridge.exe up`）。
-2. 程序会自动拉起一个独立的 Edge / Chrome 调试窗口（登录态保存在当前目录 `.webbridge-profile\`，不影响日常浏览器），并自动打开 DeepSeek 与腾讯元宝页面。
-3. 首次使用在浏览器中分别登录你的 DeepSeek / 腾讯元宝账号即可（后续启动自动保持登录）。
-4. 保持命令行窗口与调试浏览器开启（可最小化），回到 OpenCode 选好模型直接开始对话。
+1. 打开 `%USERPROFILE%\.config\opencode\`（若文件夹不存在则新建）。
+2. 若该目录下**已存在 `opencode.json`**，将 `opencode.example.json` 中的 `"provider": { "webbridge": { ... } }` 合并进去（不要另建 `opencode.jsonc`，以免被忽略）；若不存在则直接复制并重命名为 `opencode.json`。
+3. 重启 OpenCode，输入 `/models` 即可选择 `web/deepseek`、`web/yuanbao` 或 `web/mock`。
 
-> 想先不登录浏览器、仅测试 OpenCode 配置是否连通？可在终端运行 `start.bat probe`，在 OpenCode 中发送任意消息，收到 `[WebBridge Probe OK]` 即表示链路畅通。
+#### 2) Codex CLI / Codex App（`/v1/responses`）
 
-## 二、macOS / Linux 下载使用
+将 `codex.example.toml` 内容合并到 `%USERPROFILE%\.codex\config.toml`（macOS/Linux 为 `~/.codex/config.toml`）：
 
-解压 `.tar.gz` 后，同样将 `opencode.example.json` 合并到 `~/.config/opencode/opencode.json`，然后执行：
+```toml
+model_provider = "webbridge"
+model = "web/deepseek"
+
+[model_providers.webbridge]
+name = "WebBridge Local Gateway"
+base_url = "http://127.0.0.1:18789/v1"
+env_key = "WEBBRIDGE_TOKEN"
+wire_api = "responses"
+```
+
+#### 3) Claude Code（`/v1/messages`）
+
+在终端设置环境变量指向本地网关后启动 `claude`：
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:18789"
+$env:ANTHROPIC_API_KEY = "dev-local-token"
+claude --model web/deepseek
+```
+
+### 第 4 步：双击 `start.bat` 一键启动
+
+1. 双击解压目录中的 **`start.bat`**（等价于运行 `webbridge.exe up`）。
+2. 程序会自动拉起独立 Edge / Chrome 调试窗口（登录态保存在 `.webbridge-profile\`，不影响日常浏览器），并自动打开 DeepSeek 与腾讯元宝页面。
+3. 首次使用在浏览器中手动登录你的账号即可（后续启动自动保持登录）。
+4. 保持命令行窗口与调试浏览器开启（可最小化），回到 OpenCode / Codex / Claude Code 直接开始对话。
+
+## 二、常用自检与运维接口
+
+```powershell
+# 本地一键自检（检查浏览器路径、Profile 锁、CDP 连通性、各 Provider 登录态与输入框/发送按钮/附件控件）
+.\webbridge.exe probe --check
+
+# 仅测试客户端配置连通性（不打开网页，回显请求头与 session_id）
+.\start.bat probe
+```
+
+运行中可通过本地管理接口（需携带 `Authorization: Bearer dev-local-token`）排查或运维：
+- `GET http://127.0.0.1:18789/admin/health`：查看已注册模型、协议列表与活跃请求数
+- `GET http://127.0.0.1:18789/admin/status`：查看各 Provider 熔断状态、人工接管暂停状态与审计计数
+- `POST http://127.0.0.1:18789/admin/providers/{id}/resume`：在浏览器手动完成登录或验证码后恢复站点调度
+- `POST http://127.0.0.1:18789/admin/providers/reload`：修改 `providers/` 下脚本后免重启热重载
+- `POST http://127.0.0.1:18789/admin/requests/{id}/cancel`：主动中止指定生成请求
+
+## 三、macOS / Linux 下载使用
+
+解压 `.tar.gz` 后，按上述方式配置 OpenCode / Codex / Claude Code，然后执行：
 
 ```bash
 chmod +x ./start.sh ./webbridge
 ./start.sh
 ```
 
-`start.sh` 会自动设置默认 `WEBBRIDGE_TOKEN` 并执行 `./webbridge up`，自动拉起持久化调试浏览器并启动多标签页网关。
-
-## 三、开发者：源码编译与测试
+## 四、开发者：源码编译、测试与插件扩展
 
 ```bash
-# 运行全部单元测试（含后台标题拦截、DeepSeek/元宝 SSE 解析、超长上下文附件降级、流式工具解析）
+# 运行全部工作区测试（8 个 crate：核心协议、提示词编译、流式工具解析、会话路由与 SQLite、调度熔断、CDP 传输、三协议网关）
 cargo test --workspace
+
+# 校验所有 Provider 脚本编码（UTF-8 无 BOM）与 JS 语法
+for f in providers/*/*.js; do node -c "$f"; done
 
 # 启动本地 Mock AI 网页靶场（用于无账号端到端验证）
 cargo run -p gateway-cli -- mock-web --bind 127.0.0.1:19999
-
-# 一键启动网关（自动拉起浏览器）
-cargo run -p gateway-cli -- up
 
 # 编译 Release 二进制
 cargo build --release -p gateway-cli
 ```
 
-完整架构基线见 [`docs/architecture.md`](./docs/architecture.md)。
+新增站点适配请参考 [`providers/README.md`](./providers/README.md) 与 `providers/_template/`；完整架构基线见 [`docs/architecture.md`](./docs/architecture.md)。

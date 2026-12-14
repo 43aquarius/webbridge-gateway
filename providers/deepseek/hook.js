@@ -1,3 +1,5 @@
+// Execution Context: MAIN world (page JavaScript context).
+// Responsibilities: intercept window.fetch & XMLHttpRequest SSE streams and parse DeepSeek fragment patches.
 (function () {
   if (typeof window !== 'undefined' && window.__wbDeepseekHookInstalled) return;
   if (typeof window !== 'undefined') window.__wbDeepseekHookInstalled = true;
@@ -215,6 +217,8 @@
 
       if ('v' in obj || 'p' in obj) {
         applyPatch(obj.p, obj.o, obj.v);
+      } else if (typeof window !== 'undefined' && window.__WB_DEBUG_SSE__) {
+        emit('debug_sse', JSON.stringify({ provider: 'deepseek', sample: raw.slice(0, 400) }));
       }
     }
 

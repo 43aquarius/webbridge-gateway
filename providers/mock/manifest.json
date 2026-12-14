@@ -16,6 +16,8 @@
     "supports_thinking_stream": false,
     "preferred_input_mode": "cdp_insert_text",
     "file_input_selector": "#file-upload",
-    "attachment_ready_timeout_secs": 10
+    "send_button_selector": "#send-btn",
+    "attachment_ready_timeout_secs": 10,
+    "new_chat_ready_timeout_ms": 2000
   }
 }

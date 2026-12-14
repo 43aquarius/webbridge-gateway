@@ -14,6 +14,8 @@ use axum::{
     Json,
 };
 use futures_core::Stream;
+use futures_util::StreamExt;
+use gateway_session::TurnAuditRecord;
 use gateway_core::{
     CanonicalMessage, CanonicalRequest, ContentPart, DisconnectPolicy, IngressProtocol,
     ProtocolExtensions, ReasoningConfig, ResponseFormat, Role, SamplingParams, StopReason,
@@ -284,12 +286,108 @@ async fn start_new_turn(
     turn_key: Option<String>,
 ) -> Result<Arc<ManagedTurn>, TransportError> {
     let req_id = canonical.request_id.clone();
+    let idempotency_key = canonical.idempotency_key.clone();
+    let session_id = canonical.identity.session_id.clone();
+    let provider_key = transport.id().to_string();
+
+    let permit = state.scheduler.acquire(&provider_key).await?;
     let cancel = CancellationToken::new();
-    let stream = transport.send(canonical, cancel.clone()).await?;
+    let mut upstream = match transport.send(canonical, cancel.clone()).await {
+        Ok(s) => s,
+        Err(e) => {
+            state.scheduler.record_error(&provider_key, &e).await;
+            return Err(e);
+        }
+    };
+
+    let scheduler = Arc::clone(&state.scheduler);
+    let store = state.store.clone();
+    let audit_req_id = req_id.clone();
+    let (tx, rx) = mpsc::channel(64);
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let started = std::time::Instant::now();
+        let mut ttft_ms: Option<i64> = None;
+        let mut input_tokens: Option<i64> = None;
+        let mut output_tokens: Option<i64> = None;
+        let mut tool_call_count: i64 = 0;
+        let mut end_state = "completed".to_string();
+        let mut err_code: Option<String> = None;
+        let mut err_summary: Option<String> = None;
+        let mut recorded = false;
+
+        while let Some(item) = upstream.next().await {
+            match &item {
+                Ok(StreamEvent::TextDelta(_)) | Ok(StreamEvent::ThinkingDelta(_)) => {
+                    if ttft_ms.is_none() {
+                        ttft_ms = Some(started.elapsed().as_millis() as i64);
+                    }
+                }
+                Ok(StreamEvent::ToolCallStart { .. }) => {
+                    tool_call_count += 1;
+                }
+                Ok(StreamEvent::Usage {
+                    input_tokens: pt,
+                    output_tokens: ct,
+                    ..
+                }) => {
+                    input_tokens = Some(*pt as i64);
+                    output_tokens = Some(*ct as i64);
+                }
+                Ok(StreamEvent::Done { stop_reason }) => {
+                    if matches!(stop_reason, StopReason::Cancelled) {
+                        end_state = "cancelled".into();
+                    }
+                    scheduler.record_success(&provider_key).await;
+                    recorded = true;
+                }
+                Err(e) => {
+                    let (_, code) = e.http_status_and_openai_type();
+                    end_state = "failed".into();
+                    err_code = Some(code.to_string());
+                    err_summary = Some(e.to_string());
+                    scheduler.record_error(&provider_key, e).await;
+                    recorded = true;
+                }
+                _ => {}
+            }
+            if tx.send(item).await.is_err() {
+                break;
+            }
+        }
+
+        if !recorded {
+            scheduler.record_success(&provider_key).await;
+        }
+        if let Some(st) = store {
+            let _ = st.record_turn_audit(&TurnAuditRecord {
+                request_id: audit_req_id,
+                idempotency_key,
+                session_id,
+                tab_id: None,
+                protocol: "openai_chat".into(),
+                route_target: provider_key,
+                diff_kind: None,
+                token_accuracy: "local_approximate".into(),
+                input_tokens,
+                output_tokens,
+                attach_count: 0,
+                tool_call_count,
+                degraded_features: None,
+                ttft_ms,
+                total_ms: Some(started.elapsed().as_millis() as i64),
+                lifecycle_end_state: end_state,
+                error_code: err_code,
+                error_summary: err_summary,
+            });
+        }
+    });
+
     let managed = ManagedTurn::spawn(
         req_id,
         turn_key,
-        stream,
+        Box::pin(ReceiverStream::new(rx)),
         cancel,
         state.config.max_replay_buffer_bytes,
     );
@@ -918,8 +1016,7 @@ mod tests {
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::Request;
-    use futures_util::StreamExt;
-    use gateway_core::{EventStream, ModelTransport, TokenAccuracy};
+        use gateway_core::{EventStream, ModelTransport, TokenAccuracy};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
@@ -990,6 +1087,9 @@ mod tests {
             transports: Arc::new(transports),
             default_model: "web/mock".into(),
             turns: Arc::new(TurnManager::new(Duration::from_secs(60))),
+            scheduler: Arc::new(gateway_scheduler::StabilityScheduler::new(Default::default())),
+            store: None,
+            reloader: None,
         };
         let app = build_router(state);
 
@@ -1030,6 +1130,9 @@ mod tests {
             transports: Arc::new(transports),
             default_model: "web/mock".into(),
             turns: Arc::new(TurnManager::new(Duration::from_secs(60))),
+            scheduler: Arc::new(gateway_scheduler::StabilityScheduler::new(Default::default())),
+            store: None,
+            reloader: None,
         };
         let app = build_router(state);
 
@@ -1107,6 +1210,9 @@ mod tests {
             transports: Arc::new(transports),
             default_model: "web/mock".into(),
             turns: Arc::new(TurnManager::new(Duration::from_secs(60))),
+            scheduler: Arc::new(gateway_scheduler::StabilityScheduler::new(Default::default())),
+            store: None,
+            reloader: None,
         };
         let app = build_router(state);
 

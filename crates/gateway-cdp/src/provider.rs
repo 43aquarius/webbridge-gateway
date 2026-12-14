@@ -27,8 +27,12 @@ pub struct ProviderCapabilities {
     pub preferred_input_mode: String,
     #[serde(default)]
     pub file_input_selector: Option<String>,
+    #[serde(default)]
+    pub send_button_selector: Option<String>,
     #[serde(default = "default_attachment_ready_timeout_secs")]
     pub attachment_ready_timeout_secs: u64,
+    #[serde(default = "default_new_chat_ready_timeout_ms")]
+    pub new_chat_ready_timeout_ms: u64,
 }
 
 impl ProviderCapabilities {
@@ -38,6 +42,13 @@ impl ProviderCapabilities {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("input[type=\"file\"]")
+    }
+
+    pub fn send_button_selector_trimmed(&self) -> Option<&str> {
+        self.send_button_selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -55,6 +66,9 @@ fn default_input_mode() -> String {
 }
 fn default_attachment_ready_timeout_secs() -> u64 {
     15
+}
+fn default_new_chat_ready_timeout_ms() -> u64 {
+    3000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,11 +107,21 @@ impl ProviderPlugin {
             TransportError::Fatal(format!("invalid manifest {}: {e}", manifest_path.display()))
         })?;
 
+        if manifest.schema_version == 0 || manifest.id.trim().is_empty() || manifest.home_url.trim().is_empty() {
+            return Err(TransportError::Fatal(format!(
+                "invalid manifest {}: schema_version, id, and home_url must be non-empty",
+                manifest_path.display()
+            )));
+        }
         if manifest.tier == ProviderTier::Unsupported {
             return Err(TransportError::UnsupportedCapability(format!(
                 "provider `{}` is marked unsupported",
                 manifest.id
             )));
+        }
+        let mut manifest = manifest;
+        if manifest.tier == ProviderTier::Tier3DomFallback {
+            manifest.allow_tool_calling = false;
         }
 
         let hook_js = std::fs::read_to_string(dir.join("hook.js")).map_err(|e| {

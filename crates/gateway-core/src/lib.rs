@@ -37,6 +37,16 @@ impl Default for DisconnectPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolParsePolicy {
+    /// 严格校验：未知工具名、非法参数或未闭合工具块立即返回错误
+    #[default]
+    Strict,
+    /// 容错降级：遇到未知工具名或无法解析的伪工具调用时降级为普通文本 content 返回
+    FallbackToText,
+}
+
 /// 三层无损包络 IR：核心路由 + 完整规范载荷 + 协议专有扩展与透传体
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanonicalRequest {

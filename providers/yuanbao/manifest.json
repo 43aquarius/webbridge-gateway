@@ -16,6 +16,8 @@
     "supports_thinking_stream": true,
     "preferred_input_mode": "cdp_insert_text",
     "file_input_selector": "input[type=\"file\"]",
-    "attachment_ready_timeout_secs": 20
+    "send_button_selector": "#yuanbao-send-btn, [class*=\"SendButton_sendButton\"]",
+    "attachment_ready_timeout_secs": 20,
+    "new_chat_ready_timeout_ms": 3000
   }
 }

@@ -1,4 +1,4 @@
-use gateway_core::{StreamEvent, ToolDef, TransportError};
+use gateway_core::{StreamEvent, ToolDef, ToolParsePolicy, TransportError};
 use jsonschema::Validator;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -8,7 +8,12 @@ use uuid::Uuid;
 enum ParserState {
     Prose,
     TagHeader,
-    TagPayload { name: String, call_id: String, index: usize },
+    TagPayload {
+        name: String,
+        call_id: String,
+        index: usize,
+        raw_header: String,
+    },
 }
 
 struct CompiledTool {
@@ -20,6 +25,7 @@ struct CompiledTool {
 /// - 128-bit Nonce 分隔标签 `<wb_call_<nonce> name="...">...</wb_call_<nonce>>`
 /// - Prose 尾部做动态前缀 holdback，绝不把半截标签泄露到正文流
 /// - 闭合后使用原始 JSON Schema 严格校验（严禁擅自增删字段）
+/// - 支持 `ToolParsePolicy::FallbackToText`：对未知工具名或异常伪工具调用降级为普通文本
 pub struct StreamingToolParser {
     open_prefix: String,
     close_tag: String,
@@ -28,6 +34,7 @@ pub struct StreamingToolParser {
     tools: HashMap<String, CompiledTool>,
     allow_parallel: bool,
     enabled: bool,
+    policy: ToolParsePolicy,
     next_tool_index: usize,
 }
 
@@ -37,6 +44,22 @@ impl StreamingToolParser {
         tool_defs: &[ToolDef],
         allow_parallel: bool,
         enabled: bool,
+    ) -> Result<Self, TransportError> {
+        Self::with_policy(
+            nonce,
+            tool_defs,
+            allow_parallel,
+            enabled,
+            ToolParsePolicy::Strict,
+        )
+    }
+
+    pub fn with_policy(
+        nonce: &str,
+        tool_defs: &[ToolDef],
+        allow_parallel: bool,
+        enabled: bool,
+        policy: ToolParsePolicy,
     ) -> Result<Self, TransportError> {
         let mut tools = HashMap::with_capacity(tool_defs.len());
         for def in tool_defs {
@@ -65,6 +88,7 @@ impl StreamingToolParser {
             tools,
             allow_parallel,
             enabled,
+            policy,
             next_tool_index: 0,
         })
     }
@@ -110,18 +134,33 @@ impl StreamingToolParser {
                     if let Some(gt) = self.buf.find('>') {
                         let header = self.buf[..=gt].to_string();
                         self.buf.drain(..=gt);
-                        let name = parse_attr(&header, "name").ok_or_else(|| {
-                            TransportError::ParseFailed(format!(
+                        let Some(name) = parse_attr(&header, "name") else {
+                            if self.policy == ToolParsePolicy::FallbackToText {
+                                events.push(StreamEvent::TextDelta(header));
+                                self.state = ParserState::Prose;
+                                continue;
+                            }
+                            return Err(TransportError::ParseFailed(format!(
                                 "missing `name` attribute in tool tag header: {header}"
-                            ))
-                        })?;
+                            )));
+                        };
                         if !self.tools.contains_key(&name) {
+                            if self.policy == ToolParsePolicy::FallbackToText {
+                                events.push(StreamEvent::TextDelta(header));
+                                self.state = ParserState::Prose;
+                                continue;
+                            }
                             return Err(TransportError::SchemaViolation {
                                 tool: name,
                                 reason: "unknown tool name".into(),
                             });
                         }
                         if !self.allow_parallel && self.next_tool_index >= 1 {
+                            if self.policy == ToolParsePolicy::FallbackToText {
+                                events.push(StreamEvent::TextDelta(header));
+                                self.state = ParserState::Prose;
+                                continue;
+                            }
                             return Err(TransportError::ParseFailed(
                                 "parallel_tool_calls is disabled, but model emitted multiple calls"
                                     .into(),
@@ -135,9 +174,16 @@ impl StreamingToolParser {
                             name,
                             call_id,
                             index,
+                            raw_header: header,
                         };
                     } else {
                         if self.buf.len() > 2048 {
+                            if self.policy == ToolParsePolicy::FallbackToText {
+                                let raw = std::mem::take(&mut self.buf);
+                                events.push(StreamEvent::TextDelta(raw));
+                                self.state = ParserState::Prose;
+                                continue;
+                            }
                             return Err(TransportError::ParseFailed(
                                 "unterminated tool tag header".into(),
                             ));
@@ -149,6 +195,7 @@ impl StreamingToolParser {
                     name,
                     call_id,
                     index,
+                    raw_header,
                 } => {
                     if let Some(close_pos) = self.buf.find(&self.close_tag) {
                         let raw_payload = self.buf[..close_pos].to_string();
@@ -157,19 +204,34 @@ impl StreamingToolParser {
                         let name = name.clone();
                         let call_id = call_id.clone();
                         let index = *index;
+                        let raw_header = raw_header.clone();
                         self.state = ParserState::Prose;
 
-                        let validated_args = self.validate_payload(&name, &raw_payload)?;
-                        events.push(StreamEvent::ToolCallStart {
-                            index,
-                            id: call_id,
-                            name,
-                        });
-                        events.push(StreamEvent::ToolCallArgsDelta {
-                            index,
-                            delta: validated_args,
-                        });
-                        events.push(StreamEvent::ToolCallEnd { index });
+                        match self.validate_payload(&name, &raw_payload) {
+                            Ok(validated_args) => {
+                                events.push(StreamEvent::ToolCallStart {
+                                    index,
+                                    id: call_id,
+                                    name,
+                                });
+                                events.push(StreamEvent::ToolCallArgsDelta {
+                                    index,
+                                    delta: validated_args,
+                                });
+                                events.push(StreamEvent::ToolCallEnd { index });
+                            }
+                            Err(err) => {
+                                if self.policy == ToolParsePolicy::FallbackToText {
+                                    self.next_tool_index = self.next_tool_index.saturating_sub(1);
+                                    events.push(StreamEvent::TextDelta(format!(
+                                        "{raw_header}{raw_payload}{}",
+                                        self.close_tag
+                                    )));
+                                } else {
+                                    return Err(err);
+                                }
+                            }
+                        }
                     } else {
                         break;
                     }
@@ -180,22 +242,44 @@ impl StreamingToolParser {
         Ok(events)
     }
 
-    /// 流正常结束时冲刷剩余缓冲区；若处于未闭合工具块则显式报错
+    /// 流正常结束时冲刷剩余缓冲区；Strict 模式下若处于未闭合工具块则显式报错，
+    /// FallbackToText 模式下将未闭合缓冲降级为普通文本。
     pub fn finish(&mut self) -> Result<Vec<StreamEvent>, TransportError> {
         let mut events = Vec::new();
-        match &self.state {
+        let state = std::mem::replace(&mut self.state, ParserState::Prose);
+        match state {
             ParserState::Prose => {
                 if !self.buf.is_empty() {
                     events.push(StreamEvent::TextDelta(std::mem::take(&mut self.buf)));
                 }
                 Ok(events)
             }
-            ParserState::TagHeader => Err(TransportError::ParseFailed(
-                "stream ended with unterminated tool tag header".into(),
-            )),
-            ParserState::TagPayload { name, .. } => Err(TransportError::ParseFailed(format!(
-                "stream ended with unterminated tool call payload for `{name}`"
-            ))),
+            ParserState::TagHeader => {
+                if self.policy == ToolParsePolicy::FallbackToText {
+                    if !self.buf.is_empty() {
+                        events.push(StreamEvent::TextDelta(std::mem::take(&mut self.buf)));
+                    }
+                    Ok(events)
+                } else {
+                    Err(TransportError::ParseFailed(
+                        "stream ended with unterminated tool tag header".into(),
+                    ))
+                }
+            }
+            ParserState::TagPayload {
+                name, raw_header, ..
+            } => {
+                if self.policy == ToolParsePolicy::FallbackToText {
+                    self.next_tool_index = self.next_tool_index.saturating_sub(1);
+                    let tail = std::mem::take(&mut self.buf);
+                    events.push(StreamEvent::TextDelta(format!("{raw_header}{tail}")));
+                    Ok(events)
+                } else {
+                    Err(TransportError::ParseFailed(format!(
+                        "stream ended with unterminated tool call payload for `{name}`"
+                    )))
+                }
+            }
         }
     }
 
@@ -422,5 +506,74 @@ mod tests {
         let bad = format!("<wb_call_{nonce} name=\"read_file\">{{}}</wb_call_{nonce}>");
         let err = parser.push(&bad).unwrap_err();
         assert!(matches!(err, TransportError::SchemaViolation { .. }));
+    }
+
+    #[test]
+    fn fallback_to_text_downgrades_unknown_tool_and_invalid_json_without_aborting() {
+        let nonce = "9f2a4c8e1b0d7a3f5c6e2d1a8b9c4e7f";
+        let mut parser = StreamingToolParser::with_policy(
+            nonce,
+            &sample_tools(),
+            true,
+            true,
+            ToolParsePolicy::FallbackToText,
+        )
+        .unwrap();
+
+        let input = format!(
+            "前置文本\n<wb_call_{nonce} name=\"unknown_tool\">{{\"a\":1}}</wb_call_{nonce}>\n\
+             <wb_call_{nonce} name=\"read_file\">{{not valid json}}</wb_call_{nonce}>\n\
+             <wb_call_{nonce} name=\"grep\">{{\"pattern\":\"ok\"}}</wb_call_{nonce}>"
+        );
+
+        let mut events = parser.push(&input).unwrap();
+        events.extend(parser.finish().unwrap());
+
+        assert_eq!(parser.tool_call_count(), 1);
+        let prose: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(prose.contains("前置文本"));
+        assert!(prose.contains("unknown_tool"));
+        assert!(prose.contains("{not valid json}"));
+
+        let tool_names: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallStart { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_names, vec!["grep"]);
+    }
+
+    #[test]
+    fn fallback_to_text_flushes_unterminated_tag_on_finish() {
+        let nonce = "9f2a4c8e1b0d7a3f5c6e2d1a8b9c4e7f";
+        let mut parser = StreamingToolParser::with_policy(
+            nonce,
+            &sample_tools(),
+            true,
+            true,
+            ToolParsePolicy::FallbackToText,
+        )
+        .unwrap();
+        let partial = format!("说明：<wb_call_{nonce} name=\"read_file\">{{\"path\":\"a.rs\"");
+        let mut events = parser.push(&partial).unwrap();
+        events.extend(parser.finish().unwrap());
+
+        assert_eq!(parser.tool_call_count(), 0);
+        let prose: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prose, partial);
     }
 }

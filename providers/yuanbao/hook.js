@@ -1,3 +1,6 @@
+// Execution Context: MAIN world (page JavaScript context).
+// Responsibilities: intercept window.fetch & XMLHttpRequest SSE streams, parse Yuanbao frames,
+// and expose MAIN-world DOM helpers (__wbEnsureFileInputMounted) that require native prototype access.
 (function () {
   if (typeof window !== 'undefined' && window.__wbYuanbaoHookInstalled) return;
   if (typeof window !== 'undefined') window.__wbYuanbaoHookInstalled = true;
@@ -18,7 +21,19 @@
     return true;
   }
 
-  function createYuanbaoStreamParser(emit) {
+  function extractItemText(item) {
+    if (!item || typeof item !== 'object') return '';
+    if (typeof item.msg === 'string') return item.msg;
+    if (typeof item.content === 'string') return item.content;
+    if (typeof item.text === 'string') return item.text;
+    return '';
+  }
+
+  function createYuanbaoStreamParser(emit, options) {
+    const debugUnknown = Boolean(
+      (options && options.debugUnknown) ||
+        (typeof window !== 'undefined' && window.__WB_DEBUG_SSE__)
+    );
     let lineBuf = '';
     let doneEmitted = false;
     let errored = false;
@@ -60,9 +75,24 @@
       if (t === 'deepSearch') {
         if (Array.isArray(obj.contents)) {
           for (const item of obj.contents) {
-            if (item && item.type === 'text' && typeof item.msg === 'string' && item.msg) {
-              if (!CONTROL_LINE_RE.test(item.msg.trim())) {
-                emit('thinking', item.msg);
+            if (item && item.type === 'text') {
+              const txt = extractItemText(item);
+              if (txt && !CONTROL_LINE_RE.test(txt.trim())) {
+                emit('thinking', txt);
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (t === 'deepSearchAgent') {
+        if (Array.isArray(obj.contents)) {
+          for (const item of obj.contents) {
+            if (item && item.type === 'text') {
+              const txt = extractItemText(item);
+              if (txt && !CONTROL_LINE_RE.test(txt.trim())) {
+                emit('text', txt);
               }
             }
           }
@@ -71,14 +101,7 @@
       }
 
       if (t === 'text' || t === 'answer' || t === 'content') {
-        const text =
-          typeof obj.msg === 'string'
-            ? obj.msg
-            : typeof obj.content === 'string'
-            ? obj.content
-            : typeof obj.text === 'string'
-            ? obj.text
-            : '';
+        const text = extractItemText(obj);
         if (text && !CONTROL_LINE_RE.test(text.trim())) {
           emit('text', text);
         }
@@ -95,6 +118,11 @@
         if (obj.stopReason) {
           emitDoneOnce();
         }
+        return;
+      }
+
+      if (debugUnknown) {
+        emit('debug_sse', JSON.stringify({ provider: 'yuanbao', type: t || null, sample: raw.slice(0, 400) }));
       }
     }
 
@@ -124,9 +152,90 @@
     };
   }
 
+  // MAIN-world silent file input mounting helper:
+  // Yuanbao mounts <input type="file"> lazily after clicking "添加" -> "本地文件".
+  async function ensureFileInputMounted() {
+    if (document.querySelector('input[type="file"]')) {
+      return true;
+    }
+
+    const isVisible = (el) => !!(el && el.offsetWidth > 0 && el.offsetHeight > 0);
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    const findClickableByLabels = (labels, extraSelectors) => {
+      if (Array.isArray(extraSelectors)) {
+        for (const sel of extraSelectors) {
+          const found = document.querySelector(sel);
+          if (isVisible(found)) return found;
+        }
+      }
+      const nodes = document.querySelectorAll('button, div[role="button"], span[role="button"], li, a, div');
+      for (const el of nodes) {
+        if (!isVisible(el)) continue;
+        const text = (
+          el.getAttribute('aria-label') ||
+          el.getAttribute('title') ||
+          el.textContent ||
+          ''
+        )
+          .trim()
+          .toLowerCase();
+        if (!text || text.length > 24) continue;
+        for (const label of labels) {
+          if (text === label || text.includes(label)) {
+            return el;
+          }
+        }
+      }
+      return null;
+    };
+
+    const origInputClick = HTMLInputElement.prototype.click;
+    HTMLInputElement.prototype.click = function () {
+      if (this && String(this.type || '').toLowerCase() === 'file') {
+        return;
+      }
+      return origInputClick.apply(this, arguments);
+    };
+
+    try {
+      const addBtn = findClickableByLabels(
+        ['添加', '上传文件', '上传附件', '附件'],
+        [
+          '[class*="UploadButton"]',
+          '[class*="AddButton"]',
+          '[class*="FileUpload"]',
+          '[data-testid*="upload"]',
+        ]
+      );
+      if (addBtn) {
+        addBtn.click();
+        await sleep(60);
+      }
+
+      if (!document.querySelector('input[type="file"]')) {
+        const localFileItem = findClickableByLabels(['本地文件', '从本地上传', '上传文件']);
+        if (localFileItem) {
+          localFileItem.click();
+        }
+      }
+
+      for (let i = 0; i < 16; i++) {
+        if (document.querySelector('input[type="file"]')) {
+          return true;
+        }
+        await sleep(50);
+      }
+      return Boolean(document.querySelector('input[type="file"]'));
+    } finally {
+      HTMLInputElement.prototype.click = origInputClick;
+    }
+  }
+
   if (typeof window !== 'undefined') {
     window.__wbCreateYuanbaoParser = createYuanbaoStreamParser;
     window.__wbIsYuanbaoChatUrl = isYuanbaoChatUrl;
+    window.__wbEnsureFileInputMounted = ensureFileInputMounted;
   }
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { createYuanbaoStreamParser, isYuanbaoChatUrl };
@@ -157,7 +266,7 @@
     };
   }
 
-  // 1) 拦截 window.fetch
+  // 1) Intercept window.fetch
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {
     window.fetch = async function (input, init) {
@@ -199,7 +308,7 @@
     };
   }
 
-  // 2) 拦截 XMLHttpRequest
+  // 2) Intercept XMLHttpRequest
   const origOpen = XMLHttpRequest.prototype.open;
   const origSend = XMLHttpRequest.prototype.send;
 

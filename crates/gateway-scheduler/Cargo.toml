@@ -1,0 +1,11 @@
+[package]
+name = "gateway-scheduler"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gateway-core = { path = "../gateway-core" }
+rand.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true

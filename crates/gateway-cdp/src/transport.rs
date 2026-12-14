@@ -4,22 +4,44 @@ use crate::provider::{ProviderPlugin, ProviderTier};
 use async_trait::async_trait;
 use gateway_core::{
     generate_128bit_hex, CanonicalRequest, EventStream, ModelTransport, StopReason, StreamEvent,
-    TokenAccuracy, ToolChoice, TransportError,
+    TokenAccuracy, ToolChoice, ToolParsePolicy, TransportError,
 };
 use gateway_parser::StreamingToolParser;
 use gateway_prompt::{compile_delta_messages, compile_full_prompt};
+use gateway_session::redact_secrets;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 const BINDING_NAME: &str = "__wbEmit";
 const ISOLATED_WORLD_NAME: &str = "wb_main_bridge";
+const DEFAULT_POOL_SLOT: &str = "__default__";
+
+#[derive(Debug, Clone, Copy)]
+pub struct CdpTransportOptions {
+    pub tool_parse_policy: ToolParsePolicy,
+    pub debug_unknown_sse: bool,
+    pub redact_attachment_secrets: bool,
+    pub max_tabs_per_provider: usize,
+}
+
+impl Default for CdpTransportOptions {
+    fn default() -> Self {
+        Self {
+            tool_parse_policy: ToolParsePolicy::Strict,
+            debug_unknown_sse: false,
+            redact_attachment_secrets: true,
+            max_tabs_per_provider: 4,
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct BridgeEnvelope {
@@ -34,6 +56,7 @@ struct BridgeEnvelope {
 }
 
 struct ActiveTabState {
+    target_id: String,
     session: Arc<CdpSession>,
     root_frame_id: String,
     isolated_ctx_id: i64,
@@ -47,34 +70,96 @@ struct ActiveTabState {
 /// CDP Web Transport：
 /// - 主 Frame 专属 executionContextId 隔离世界 Binding
 /// - 严格连续序号 seq == last_seq + 1 校验
-/// - 支持按 session_id 切换自动开启新对话并重注完整上下文
-/// - 支持超长上下文自动落盘并通过 CDP DOM.setFileInputFiles 上传附件
+/// - 多会话并发标签页池（按 `(user_scope, session_id, agent_id)` 隔离，防止主/子代理串台）
+/// - 缓存标签页失活自动重建与多标签页防冲突锁定
+/// - 附件密钥自动脱敏 + CDP DOM.setFileInputFiles 上传与就绪检测
+/// - 网关侧显式发送按钮兜底、插件热重载与分阶段耗时日志打点
 pub struct CdpWebTransport {
     id: String,
     debug_base_url: String,
-    plugin: ProviderPlugin,
-    tab: Arc<Mutex<Option<ActiveTabState>>>,
+    plugin: Arc<RwLock<ProviderPlugin>>,
+    options: CdpTransportOptions,
+    tab_pool: Arc<Mutex<HashMap<String, Arc<Mutex<Option<ActiveTabState>>>>>>,
 }
 
 impl CdpWebTransport {
     pub fn new(debug_base_url: String, plugin: ProviderPlugin) -> Self {
+        Self::new_with_options(debug_base_url, plugin, CdpTransportOptions::default())
+    }
+
+    pub fn new_with_options(
+        debug_base_url: String,
+        plugin: ProviderPlugin,
+        options: CdpTransportOptions,
+    ) -> Self {
         Self {
             id: format!("web:{}", plugin.manifest.id),
             debug_base_url,
-            plugin,
-            tab: Arc::new(Mutex::new(None)),
+            plugin: Arc::new(RwLock::new(plugin)),
+            options,
+            tab_pool: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub fn home_url(&self) -> &str {
-        &self.plugin.manifest.home_url
+    /// 热重载磁盘上的 manifest.json / hook.js / input.js，并清空已缓存标签页以注入新脚本
+    pub async fn reload_plugin(&self) -> Result<String, TransportError> {
+        let dir = self.plugin.read().await.dir.clone();
+        let reloaded = ProviderPlugin::load_from_dir(&dir)?;
+        let id = reloaded.manifest.id.clone();
+        *self.plugin.write().await = reloaded;
+        let slots: Vec<Arc<Mutex<Option<ActiveTabState>>>> =
+            self.tab_pool.lock().await.values().cloned().collect();
+        for slot in slots {
+            *slot.lock().await = None;
+        }
+        info!(provider = %id, dir = %dir.display(), "Hot-reloaded provider plugin scripts");
+        Ok(id)
+    }
+
+    async fn resolve_pool_slot(&self, route_key: Option<&str>) -> Arc<Mutex<Option<ActiveTabState>>> {
+        let mut pool = self.tab_pool.lock().await;
+        let slot_key = match route_key {
+            Some(rk) if self.options.max_tabs_per_provider > 1 => {
+                if pool.contains_key(rk) || pool.len() < self.options.max_tabs_per_provider {
+                    rk.to_string()
+                } else {
+                    DEFAULT_POOL_SLOT.to_string()
+                }
+            }
+            _ => DEFAULT_POOL_SLOT.to_string(),
+        };
+        Arc::clone(
+            pool.entry(slot_key)
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    }
+
+    async fn collect_claimed_target_ids(&self, exclude_slot: &Arc<Mutex<Option<ActiveTabState>>>) -> HashSet<String> {
+        let slots: Vec<Arc<Mutex<Option<ActiveTabState>>>> =
+            self.tab_pool.lock().await.values().cloned().collect();
+        let mut claimed = HashSet::new();
+        for slot in slots {
+            if Arc::ptr_eq(&slot, exclude_slot) {
+                continue;
+            }
+            if let Ok(guard) = slot.try_lock() {
+                if let Some(st) = guard.as_ref() {
+                    claimed.insert(st.target_id.clone());
+                }
+            }
+        }
+        claimed
     }
 
     async fn init_session_on_target(
         &self,
+        plugin: &ProviderPlugin,
+        target_id: String,
         session: Arc<CdpSession>,
     ) -> Result<ActiveTabState, TransportError> {
-        session.wait_document_ready(Some(&self.plugin.manifest.home_url), Duration::from_secs(10)).await?;
+        session
+            .wait_document_ready(Some(&plugin.manifest.home_url), Duration::from_secs(10))
+            .await?;
 
         let (root_frame_id, isolated_ctx_id) = session
             .setup_main_frame_isolated_binding(BINDING_NAME, ISOLATED_WORLD_NAME)
@@ -84,29 +169,34 @@ impl CdpWebTransport {
         let channel_event = format!("wb-evt-{}", generate_128bit_hex());
         let nonce = generate_128bit_hex();
 
-        // 1) 在主 Frame 专属隔离世界注入中继脚本（仅此上下文拥有 __wbEmit）
         let relay_js = build_isolated_relay_js(&channel_event, &tab_secret);
         session
             .eval_in_context(Some(isolated_ctx_id), &relay_js)
             .await?;
 
-        // 2) 在主 Frame 主世界注入 hook.js 与 input.js
         let main_bootstrap = format!(
-            "window.__WB_CHANNEL_EVENT__ = {};\n{}\n{}",
+            "window.__WB_CHANNEL_EVENT__ = {};\nwindow.__WB_DEBUG_SSE__ = {};\n{}\n{}",
             serde_json::to_string(&channel_event).unwrap(),
-            self.plugin.hook_js,
-            self.plugin.input_js
+            if self.options.debug_unknown_sse {
+                "true"
+            } else {
+                "false"
+            },
+            plugin.hook_js,
+            plugin.input_js
         );
         session.eval_in_context(None, &main_bootstrap).await?;
 
         info!(
-            provider = %self.plugin.manifest.id,
+            provider = %plugin.manifest.id,
+            target_id = %target_id,
             root_frame = %root_frame_id,
             isolated_ctx = isolated_ctx_id,
             "CDP tab initialized with main-frame isolated binding"
         );
 
         Ok(ActiveTabState {
+            target_id,
             session,
             root_frame_id,
             isolated_ctx_id,
@@ -118,25 +208,68 @@ impl CdpWebTransport {
         })
     }
 
-    async fn ensure_tab(&self) -> Result<Arc<Mutex<Option<ActiveTabState>>>, TransportError> {
-        let mut guard = self.tab.lock().await;
-        if guard.is_some() {
-            return Ok(Arc::clone(&self.tab));
+    async fn ensure_tab(
+        &self,
+        plugin: &ProviderPlugin,
+        route_key: Option<&str>,
+    ) -> Result<(Arc<Mutex<Option<ActiveTabState>>>, u64), TransportError> {
+        let t0 = Instant::now();
+        let slot = self.resolve_pool_slot(route_key).await;
+        let claimed = self.collect_claimed_target_ids(&slot).await;
+
+        let mut guard = slot.lock().await;
+        let mut preferred_id: Option<String> = None;
+
+        if let Some(existing) = guard.as_ref() {
+            let listed = CdpSession::is_target_listed(&self.debug_base_url, &existing.target_id).await;
+            let alive = if listed {
+                existing.session.is_alive().await
+            } else {
+                false
+            };
+            if listed && alive {
+                return Ok((Arc::clone(&slot), t0.elapsed().as_millis() as u64));
+            }
+            warn!(
+                provider = %plugin.manifest.id,
+                target_id = %existing.target_id,
+                listed,
+                alive,
+                "Cached CDP tab became stale or unresponsive; rebuilding tab session"
+            );
+            preferred_id = if listed {
+                Some(existing.target_id.clone())
+            } else {
+                None
+            };
+            *guard = None;
         }
 
-        let target = CdpSession::discover_or_open_target(
+        let mut target = CdpSession::discover_or_open_target_with_preference(
             &self.debug_base_url,
-            &self.plugin.manifest.home_url,
-            &self.plugin.manifest.url_patterns,
+            &plugin.manifest.home_url,
+            &plugin.manifest.url_patterns,
+            preferred_id.as_deref(),
         )
         .await?;
+
+        // 若该 target_id 已被其他并发会话槽位占用，则为本会话独立新开标签页避免串台
+        if claimed.contains(&target.id) {
+            info!(
+                provider = %plugin.manifest.id,
+                claimed_target = %target.id,
+                "Target tab is claimed by another concurrent session; opening dedicated tab"
+            );
+            target = CdpSession::open_new_tab(&self.debug_base_url, &plugin.manifest.home_url).await?;
+        }
+
+        let target_id = target.id.clone();
         let target_url = target.url.clone();
         let ws_url = target
             .ws_url
             .ok_or_else(|| TransportError::Fatal("target missing ws_url".into()))?;
         let session = Arc::new(CdpSession::connect(&ws_url).await?);
-        let host_part = self
-            .plugin
+        let host_part = plugin
             .manifest
             .home_url
             .trim_start_matches("https://")
@@ -144,22 +277,53 @@ impl CdpWebTransport {
             .split('/')
             .next()
             .unwrap_or("");
-        if target_url == "about:blank" || (!host_part.is_empty() && !target_url.contains(host_part)) {
-            session.navigate(&self.plugin.manifest.home_url).await?;
+        if target_url == "about:blank" || (!host_part.is_empty() && !target_url.contains(host_part))
+        {
+            session.navigate(&plugin.manifest.home_url).await?;
         }
-        let state = self.init_session_on_target(session).await?;
+        let state = self.init_session_on_target(plugin, target_id, session).await?;
         *guard = Some(state);
         drop(guard);
-        Ok(Arc::clone(&self.tab))
+        Ok((slot, t0.elapsed().as_millis() as u64))
+    }
+
+    async fn wait_new_chat_ready(&self, plugin: &ProviderPlugin, session: &CdpSession) {
+        let timeout_ms = plugin
+            .manifest
+            .capabilities
+            .new_chat_ready_timeout_ms
+            .max(500);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let check_js = r#"(function() {
+            if (typeof window.__wbIsChatReady === 'function') return Boolean(window.__wbIsChatReady());
+            if (typeof window.__wbFocusInput === 'function') return Boolean(window.__wbFocusInput());
+            return document.readyState === 'complete';
+        })()"#;
+        loop {
+            if let Ok(Value::Bool(true)) = session.eval_in_context(None, check_js).await {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                warn!(
+                    provider = %plugin.manifest.id,
+                    timeout_ms,
+                    "New chat readiness check timed out; continuing cautiously"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
 
     async fn wait_attachment_ready(
         &self,
+        plugin: &ProviderPlugin,
         session: &CdpSession,
         filename: &str,
     ) -> Result<(), TransportError> {
         let timeout = Duration::from_secs(
-            self.plugin
+            plugin
                 .manifest
                 .capabilities
                 .attachment_ready_timeout_secs
@@ -183,6 +347,62 @@ impl CdpWebTransport {
                 )));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn ensure_submitted_fallback(&self, plugin: &ProviderPlugin, session: &CdpSession) {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let is_empty = session
+            .eval_in_context(
+                None,
+                "(typeof window.__wbIsInputEmpty === 'function' ? Boolean(window.__wbIsInputEmpty()) : true)",
+            )
+            .await
+            .unwrap_or(Value::Bool(true));
+
+        if is_empty == Value::Bool(true) {
+            return;
+        }
+
+        let submitted_via_hook = session
+            .eval_in_context(
+                None,
+                "(typeof window.__wbSubmitInput === 'function' ? Boolean(window.__wbSubmitInput()) : false)",
+            )
+            .await
+            .unwrap_or(Value::Bool(false));
+
+        if submitted_via_hook == Value::Bool(true) {
+            info!(
+                provider = %plugin.manifest.id,
+                "Input remained non-empty after Enter; triggered explicit __wbSubmitInput() fallback"
+            );
+            return;
+        }
+
+        if let Some(sel) = plugin.manifest.capabilities.send_button_selector_trimmed() {
+            let click_js = format!(
+                r#"(function() {{
+                    const el = document.querySelector({});
+                    if (el && el.offsetWidth > 0 && el.offsetHeight > 0) {{
+                        el.click();
+                        return true;
+                    }}
+                    return false;
+                }})()"#,
+                serde_json::to_string(sel).unwrap()
+            );
+            let clicked = session
+                .eval_in_context(None, &click_js)
+                .await
+                .unwrap_or(Value::Bool(false));
+            if clicked == Value::Bool(true) {
+                info!(
+                    provider = %plugin.manifest.id,
+                    selector = sel,
+                    "Input remained non-empty after Enter; clicked send_button_selector fallback"
+                );
+            }
         }
     }
 }
@@ -225,8 +445,9 @@ impl ModelTransport for CdpWebTransport {
         req: CanonicalRequest,
         cancel: CancellationToken,
     ) -> Result<EventStream, TransportError> {
-        let allow_tools = self.plugin.manifest.allow_tool_calling
-            && self.plugin.manifest.tier != ProviderTier::Tier3DomFallback
+        let plugin = self.plugin.read().await.clone();
+        let allow_tools = plugin.manifest.allow_tool_calling
+            && plugin.manifest.tier != ProviderTier::Tier3DomFallback
             && !req.tools.is_empty()
             && !matches!(req.tool_choice, ToolChoice::None);
 
@@ -235,14 +456,15 @@ impl ModelTransport for CdpWebTransport {
             .explicit_route_key()
             .or_else(|| req.identity.session_id.clone());
 
-        let tab_lock = self.ensure_tab().await?;
+        let (tab_lock, tab_init_ms) = self
+            .ensure_tab(&plugin, req_session_key.as_deref())
+            .await?;
         let (session, isolated_ctx_id, tab_secret, root_frame_id, prompt_text, nonce) = {
             let mut guard = tab_lock.lock().await;
             let state = guard
                 .as_mut()
                 .ok_or_else(|| TransportError::Fatal("tab state missing".into()))?;
 
-            // 若主请求 session_id 切换，则在网页端开启新对话并重置上下文
             let session_changed = state.seeded_msg_count > 0
                 && req_session_key.is_some()
                 && state.active_session_key.is_some()
@@ -250,7 +472,7 @@ impl ModelTransport for CdpWebTransport {
 
             if session_changed {
                 info!(
-                    provider = %self.plugin.manifest.id,
+                    provider = %plugin.manifest.id,
                     "Session ID changed; resetting web conversation for isolated context"
                 );
                 let clicked = state
@@ -260,10 +482,11 @@ impl ModelTransport for CdpWebTransport {
                     .unwrap_or(Value::Bool(false));
                 if clicked != Value::Bool(true) {
                     let sess = Arc::clone(&state.session);
-                    sess.navigate(&self.plugin.manifest.home_url).await?;
-                    *state = self.init_session_on_target(sess).await?;
+                    let tid = state.target_id.clone();
+                    sess.navigate(&plugin.manifest.home_url).await?;
+                    *state = self.init_session_on_target(&plugin, tid, sess).await?;
                 } else {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    self.wait_new_chat_ready(&plugin, &state.session).await;
                     state.seeded_msg_count = 0;
                     state.nonce = generate_128bit_hex();
                 }
@@ -272,12 +495,12 @@ impl ModelTransport for CdpWebTransport {
                 state.active_session_key = req_session_key.clone();
             }
 
-            let text = if state.seeded_msg_count == 0 || req.messages.len() <= state.seeded_msg_count
-            {
-                compile_full_prompt(&req, &state.nonce)
-            } else {
-                compile_delta_messages(&req.messages[state.seeded_msg_count..], &state.nonce)
-            };
+            let text =
+                if state.seeded_msg_count == 0 || req.messages.len() <= state.seeded_msg_count {
+                    compile_full_prompt(&req, &state.nonce)
+                } else {
+                    compile_delta_messages(&req.messages[state.seeded_msg_count..], &state.nonce)
+                };
             (
                 Arc::clone(&state.session),
                 state.isolated_ctx_id,
@@ -288,11 +511,12 @@ impl ModelTransport for CdpWebTransport {
             )
         };
 
-        let mut parser = StreamingToolParser::new(
+        let mut parser = StreamingToolParser::with_policy(
             &nonce,
             &req.tools,
             req.parallel_tool_calls.unwrap_or(true),
             allow_tools,
+            self.options.tool_parse_policy,
         )?;
 
         let turn_id = req.request_id.clone();
@@ -300,10 +524,11 @@ impl ModelTransport for CdpWebTransport {
         let delivery = plan_prompt_delivery(
             &prompt_text,
             &latest_instruction,
-            &self.plugin.manifest.capabilities,
+            &plugin.manifest.capabilities,
             &turn_id,
         );
 
+        let mut attach_ready_ms: Option<u64> = None;
         let (text_to_type, temp_attachment_path): (String, Option<PathBuf>) = match delivery {
             DeliveryPlan::Inline(text) => (text, None),
             DeliveryPlan::Attachment {
@@ -311,12 +536,28 @@ impl ModelTransport for CdpWebTransport {
                 attachment_content,
                 inline_prompt,
             } => {
+                let attach_t0 = Instant::now();
+                let final_content = if self.options.redact_attachment_secrets {
+                    let (redacted, hits) = redact_secrets(&attachment_content);
+                    if hits > 0 {
+                        warn!(
+                            provider = %plugin.manifest.id,
+                            filename = %attachment_filename,
+                            redacted_secrets = hits,
+                            "Redacted potential secrets before uploading context attachment (note: remote platform may retain uploaded attachments)"
+                        );
+                    }
+                    redacted
+                } else {
+                    attachment_content
+                };
+
                 let dir = std::env::temp_dir().join("webbridge_attachments");
                 std::fs::create_dir_all(&dir).map_err(|e| {
                     TransportError::Fatal(format!("failed to create attachment temp dir: {e}"))
                 })?;
                 let file_path = dir.join(&attachment_filename);
-                std::fs::write(&file_path, attachment_content.as_bytes()).map_err(|e| {
+                std::fs::write(&file_path, final_content.as_bytes()).map_err(|e| {
                     TransportError::Fatal(format!("failed to write context attachment: {e}"))
                 })?;
                 let abs_path = std::fs::canonicalize(&file_path)
@@ -324,28 +565,28 @@ impl ModelTransport for CdpWebTransport {
                     .to_string_lossy()
                     .to_string();
 
-                let selector = self
-                    .plugin
-                    .manifest
-                    .capabilities
-                    .file_input_selector_or_default();
+                let selector = plugin.manifest.capabilities.file_input_selector_or_default();
                 info!(
-                    provider = %self.plugin.manifest.id,
+                    provider = %plugin.manifest.id,
                     filename = %attachment_filename,
-                    chars = attachment_content.chars().count(),
+                    chars = final_content.chars().count(),
                     "Prompt exceeded max_turn_inline_chars; uploading context as file attachment"
                 );
                 if let Err(e) = session.set_file_input_files(selector, &[abs_path]).await {
                     let _ = std::fs::remove_file(&file_path);
+                    if matches!(e, TransportError::StreamInterrupted(_)) {
+                        *tab_lock.lock().await = None;
+                    }
                     return Err(e);
                 }
                 if let Err(e) = self
-                    .wait_attachment_ready(&session, &attachment_filename)
+                    .wait_attachment_ready(&plugin, &session, &attachment_filename)
                     .await
                 {
                     let _ = std::fs::remove_file(&file_path);
                     return Err(e);
                 }
+                attach_ready_ms = Some(attach_t0.elapsed().as_millis() as u64);
                 (inline_prompt, Some(file_path))
             }
             DeliveryPlan::ExceedsLimitNoAttachment {
@@ -354,19 +595,29 @@ impl ModelTransport for CdpWebTransport {
             } => {
                 return Err(TransportError::ContextOverflow(format!(
                     "prompt length ({prompt_chars} chars) exceeds provider `{}` inline limit ({max_turn_inline_chars} chars) and attachment upload is unavailable",
-                    self.plugin.manifest.id
+                    plugin.manifest.id
                 )));
             }
         };
 
         let mut cdp_rx = session.subscribe();
 
-        // 通知页内 hook 本轮 turn_id 并聚焦输入框
         let prep_js = format!(
             "window.__WB_ACTIVE_TURN_ID__ = {}; (window.__wbFocusInput ? window.__wbFocusInput() : true);",
             serde_json::to_string(&turn_id).unwrap()
         );
-        let focused = session.eval_in_context(None, &prep_js).await?;
+        let focused = match session.eval_in_context(None, &prep_js).await {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(p) = temp_attachment_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                if matches!(e, TransportError::StreamInterrupted(_)) {
+                    *tab_lock.lock().await = None;
+                }
+                return Err(e);
+            }
+        };
         if focused == Value::Bool(false) {
             if let Some(p) = temp_attachment_path {
                 let _ = std::fs::remove_file(p);
@@ -376,21 +627,28 @@ impl ModelTransport for CdpWebTransport {
             ));
         }
 
-        // 输入提示词并发送
+        let submit_t0 = Instant::now();
         if let Err(e) = session.insert_text_and_enter(&text_to_type).await {
             if let Some(p) = temp_attachment_path {
                 let _ = std::fs::remove_file(p);
             }
+            if matches!(e, TransportError::StreamInterrupted(_)) {
+                *tab_lock.lock().await = None;
+            }
             return Err(e);
         }
+
+        self.ensure_submitted_fallback(&plugin, &session).await;
 
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, TransportError>>(128);
         let msg_count_after = req.messages.len() + 1;
         let tab_lock_bg = Arc::clone(&tab_lock);
+        let provider_id = plugin.manifest.id.clone();
 
         tokio::spawn(async move {
             let mut expected_seq: u64 = 1;
             let mut finished = false;
+            let mut ttft_ms: Option<u64> = None;
 
             loop {
                 tokio::select! {
@@ -407,12 +665,12 @@ impl ModelTransport for CdpWebTransport {
                                 break;
                             }
                             Err(_) => {
+                                *tab_lock_bg.lock().await = None;
                                 let _ = tx.send(Err(TransportError::StreamInterrupted("CDP event channel closed".into()))).await;
                                 break;
                             }
                         };
 
-                        // 主 Frame 导航检测：使旧隔离世界失效
                         if ev.method == "Page.frameNavigated" {
                             if ev.params.pointer("/frame/id").and_then(Value::as_str) == Some(root_frame_id.as_str()) {
                                 warn!("main frame navigated mid-turn; invalidating tab");
@@ -429,7 +687,6 @@ impl ModelTransport for CdpWebTransport {
                         if ev.params.get("name").and_then(Value::as_str) != Some(BINDING_NAME) {
                             continue;
                         }
-                        // 严格校验事件来自主 Frame 专属隔离世界
                         if ev.params.get("executionContextId").and_then(Value::as_i64) != Some(isolated_ctx_id) {
                             warn!("dropped binding call from non-main executionContextId");
                             continue;
@@ -444,7 +701,6 @@ impl ModelTransport for CdpWebTransport {
                             continue;
                         }
 
-                        // 严格连续序号校验：防丢帧拼出残缺输出
                         if env.seq != expected_seq {
                             let _ = tx.send(Err(TransportError::StreamGapDetected {
                                 expected: expected_seq,
@@ -455,12 +711,21 @@ impl ModelTransport for CdpWebTransport {
                         expected_seq += 1;
 
                         match env.kind.as_str() {
+                            "debug_sse" => {
+                                debug!(provider = %provider_id, turn_id = %turn_id, sample = %env.text, "Unrecognized SSE payload sample");
+                            }
                             "thinking" => {
+                                if ttft_ms.is_none() && !env.text.is_empty() {
+                                    ttft_ms = Some(submit_t0.elapsed().as_millis() as u64);
+                                }
                                 if !env.text.is_empty() && tx.send(Ok(StreamEvent::ThinkingDelta(env.text))).await.is_err() {
                                     break;
                                 }
                             }
                             "text" => {
+                                if ttft_ms.is_none() && !env.text.is_empty() {
+                                    ttft_ms = Some(submit_t0.elapsed().as_millis() as u64);
+                                }
                                 match parser.push(&env.text) {
                                     Ok(out_events) => {
                                         for oe in out_events {
@@ -520,6 +785,18 @@ impl ModelTransport for CdpWebTransport {
                     }
                 }
             }
+
+            let total_ms = submit_t0.elapsed().as_millis() as u64;
+            info!(
+                provider = %provider_id,
+                turn_id = %turn_id,
+                tab_init_ms,
+                attach_ready_ms = ?attach_ready_ms,
+                ttft_ms = ?ttft_ms,
+                total_ms,
+                finished,
+                "WebBridge turn timing summary"
+            );
 
             if let Some(p) = temp_attachment_path {
                 let _ = std::fs::remove_file(p);

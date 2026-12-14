@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "example_provider",
+  "name": "Example Generic SSE Provider (Tier 2 Template)",
+  "tier": "tier2_generic_sse",
+  "home_url": "https://example.com/chat",
+  "url_patterns": ["https://example.com/*"],
+  "allow_tool_calling": true,
+  "allow_iframes": false,
+  "attach_workers": false,
+  "capabilities": {
+    "supports_attachments": false,
+    "max_attachments_per_turn": 0,
+    "max_inline_chars": 2500,
+    "max_turn_inline_chars": 4500,
+    "supports_thinking_stream": false,
+    "preferred_input_mode": "cdp_insert_text",
+    "file_input_selector": "input[type=\"file\"]",
+    "send_button_selector": "button[type=\"submit\"]",
+    "attachment_ready_timeout_secs": 15,
+    "new_chat_ready_timeout_ms": 3000
+  }
+}
