@@ -23,7 +23,7 @@ debug_unknown_sse = false
 [parser]
 # strict: 严格校验工具名与参数 Schema（默认，异常直接报错）
 # fallback_to_text: 遇到未知工具名或异常伪工具调用时降级为普通文本 content 返回
-tool_parse_policy = "strict"
+tool_parse_policy = "fallback_to_text"
 
 [session]
 # 单个 Provider 最多并发维护的会话标签页数量（按 session_id / agent_id 隔离）

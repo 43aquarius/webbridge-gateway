@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-cdp"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-ingress"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-parser"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "gateway-core",
  "jsonschema",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-prompt"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "gateway-core",
  "serde_json",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-scheduler"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "gateway-core",
  "rand 0.8.8",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-session"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "gateway-core",
  "hex",
