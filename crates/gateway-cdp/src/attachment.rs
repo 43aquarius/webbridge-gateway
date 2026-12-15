@@ -18,27 +18,53 @@ pub enum DeliveryPlan {
     },
 }
 
-/// 根据 provider 能力与字数阈值决定本轮发送策略（不附加动态工具协议锚点）
+/// 根据 provider 能力与字数阈值决定本轮发送策略（不附加工具协议）
 pub fn plan_prompt_delivery(
     full_prompt: &str,
     latest_user_instruction: &str,
     caps: &ProviderCapabilities,
     turn_id: &str,
 ) -> DeliveryPlan {
-    plan_prompt_delivery_with_protocol(full_prompt, latest_user_instruction, caps, turn_id, None)
+    plan_prompt_delivery_with_tools(
+        full_prompt,
+        latest_user_instruction,
+        caps,
+        turn_id,
+        None,
+        None,
+    )
 }
 
-/// 根据 provider 能力与字数阈值决定本轮发送策略；
-/// 当启用工具调用且落盘为 `.md` 附件时：
-/// 1) 在内联引导提示词中压制网页端人设/云端沙盒/自带联网搜索，并说明外部宿主代执行机制；
-/// 2) 将动态 `<wb_call_<nonce>>` 协议与有参/无参（`{}`）单行示例前置到内联短提示词；
-/// 3) 在 `.md` 附件顶部与底部双重复述 `CRITICAL PROTOCOL` 锚点，防止长上下文“中间迷失”。
+/// 兼容入口：仅传入 `tool_nonce`，不额外内嵌紧凑工具签名清单
 pub fn plan_prompt_delivery_with_protocol(
     full_prompt: &str,
     latest_user_instruction: &str,
     caps: &ProviderCapabilities,
     turn_id: &str,
     tool_nonce: Option<&str>,
+) -> DeliveryPlan {
+    plan_prompt_delivery_with_tools(
+        full_prompt,
+        latest_user_instruction,
+        caps,
+        turn_id,
+        tool_nonce,
+        None,
+    )
+}
+
+/// 根据 provider 能力与字数阈值决定本轮发送策略；
+/// 当启用工具调用且完整上下文落盘为 `.md` 附件时：
+/// 1) 内联提示采用协作式自然语境 + 通用围栏代码块 JSON 格式（无需特殊代码块名）；
+/// 2) 若预算允许，将紧凑工具签名清单直接内嵌进正文，避免网页端漏读附件里的工具名与参数；
+/// 3) 在 `.md` 附件顶部与底部双重复述协作锚点，防止长上下文“中间迷失”。
+pub fn plan_prompt_delivery_with_tools(
+    full_prompt: &str,
+    latest_user_instruction: &str,
+    caps: &ProviderCapabilities,
+    turn_id: &str,
+    tool_nonce: Option<&str>,
+    compact_tool_summary: Option<&str>,
 ) -> DeliveryPlan {
     let prompt_chars = full_prompt.chars().count();
     let limit = caps.max_turn_inline_chars;
@@ -66,41 +92,56 @@ pub fn plan_prompt_delivery_with_protocol(
     };
     let attachment_filename = format!("webbridge_context_{suffix}.md");
 
-    let (header, attachment_content) = match tool_nonce {
-        Some(nonce) => {
-            let protocol_block = build_inline_protocol_header(&attachment_filename, nonce);
-            let wrapped_attachment = wrap_attachment_with_protocol_anchors(full_prompt, nonce);
+    let (base_header, attachment_content) = match tool_nonce {
+        Some(_nonce) => {
+            let protocol_block = build_inline_protocol_header(&attachment_filename);
+            let wrapped_attachment = wrap_attachment_with_protocol_anchors(full_prompt);
             (protocol_block, wrapped_attachment)
         }
         None => (
             format!(
-                "请完整阅读刚刚上传的附件 `{attachment_filename}`（其中包含系统指令与完整对话上下文），禁止使用网页端自带人设、云端沙盒、代码执行或联网搜索，请直接按附件要求完成本轮请求：\n\n"
+                "我已把完整任务说明与上下文上传到了附件 `{attachment_filename}`，请完整阅读后直接按附件要求完成本轮请求：\n\n"
             ),
             full_prompt.to_string(),
         ),
     };
 
-    let header_chars = header.chars().count();
     let trimmed = latest_user_instruction.trim();
-    let inline_prompt = if header_chars >= limit {
+    let user_part = if trimmed.is_empty() {
+        "请直接处理附件中的最新用户请求。".to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    let base_chars = base_header.chars().count();
+    let inline_prompt = if base_chars >= limit {
         let fallback_header = format!(
-            "请完整阅读附件 `{attachment_filename}` 并严格按其中的标签协议完成本轮请求：\n\n"
+            "请完整阅读附件 `{attachment_filename}` 并按约定代码块格式调用工具或完成本轮请求：\n\n"
         );
         let budget = limit.saturating_sub(fallback_header.chars().count()).max(32);
-        let short = if trimmed.is_empty() {
-            "请直接处理附件中的最新用户请求。".to_string()
-        } else {
-            truncate_chars(trimmed, budget)
-        };
-        format!("{fallback_header}{short}")
+        format!("{fallback_header}{}", truncate_chars(&user_part, budget))
     } else {
-        let budget = limit.saturating_sub(header_chars).max(64);
-        let short = if trimmed.is_empty() {
-            "请直接处理附件中的最新用户请求。".to_string()
-        } else {
-            truncate_chars(trimmed, budget)
+        // 优先为本轮用户指令预留至少 400 字（或剩余空间的 1/3），其余空间用于内嵌紧凑工具签名表
+        let remaining = limit.saturating_sub(base_chars);
+        let user_reserve = remaining.min(user_part.chars().count().min(remaining.max(64) / 2).max(128));
+        let tool_budget = remaining.saturating_sub(user_reserve + 24);
+
+        let tool_block = match compact_tool_summary.map(str::trim) {
+            Some(summary) if !summary.is_empty() && tool_budget >= 80 => {
+                let clipped = truncate_chars(summary, tool_budget);
+                format!("本机可用工具清单：\n{clipped}\n\n")
+            }
+            _ => String::new(),
         };
-        format!("{header}{short}")
+
+        let header_with_tools = format!("{base_header}{tool_block}本轮请求：\n");
+        let final_user_budget = limit
+            .saturating_sub(header_with_tools.chars().count())
+            .max(64);
+        format!(
+            "{header_with_tools}{}",
+            truncate_chars(&user_part, final_user_budget)
+        )
     };
 
     DeliveryPlan::Attachment {
@@ -110,28 +151,21 @@ pub fn plan_prompt_delivery_with_protocol(
     }
 }
 
-fn build_inline_protocol_header(attachment_filename: &str, nonce: &str) -> String {
+fn build_inline_protocol_header(attachment_filename: &str) -> String {
     format!(
-        "请完整阅读刚刚上传的附件 `{attachment_filename}`（含系统指令、可用工具清单与完整上下文）。\n\
-[CRITICAL PROTOCOL]\n\
-1. 严禁使用网页端自带人设、云端 Linux 沙盒、自带代码执行或联网搜索。\n\
-2. 你无需在云端访问本地路径；所有本地工具均由外部宿主代为执行。需要调用工具时，只输出精确标签并立即停止生成，下一轮会收到执行结果。\n\
-3. 工具调用格式（有参写合法 JSON；无参必须写 `{{}}`）：\n\
-   - 有参示例：<wb_call_{nonce} name=\"TOOL_NAME\">{{\"key\":\"value\"}}</wb_call_{nonce}>\n\
-   - 无参示例：<wb_call_{nonce} name=\"TOOL_NAME\">{{}}</wb_call_{nonce}>\n\n\
-本轮指令：\n"
+        "我已把完整背景说明上传到附件 `{attachment_filename}`。我本机运行着本地工具执行器，你不需要自己在云端访问本地路径，也无需使用云端沙盒。\n\
+需要调用本机工具或 MCP 时，请直接输出普通代码块（例如 ```json 或 ```），我会在本机真实执行后立刻把真实结果发回给你（代码块外尽量不要写多余解释）：\n\
+```json\n\
+{{\"name\": \"工具名\", \"arguments\": {{\"key\": \"value\"}}}}\n\
+```\n\
+无参工具请写 `\"arguments\": {{}}`。\n\n"
     )
 }
 
-fn wrap_attachment_with_protocol_anchors(full_prompt: &str, nonce: &str) -> String {
-    let anchor = format!(
-        "<!-- CRITICAL PROTOCOL ANCHOR -->\n\
-[CRITICAL PROTOCOL]\n\
-- Disable web UI persona, cloud Linux sandbox, built-in code execution, and web search.\n\
-- External host executes all local tools on your behalf; emit ONLY <wb_call_{nonce} name=\"TOOL_NAME\">JSON</wb_call_{nonce}> and stop immediately.\n\
-- Zero-arg tools MUST use `{{}}` (e.g. <wb_call_{nonce} name=\"TOOL_NAME\">{{}}</wb_call_{nonce}>).\n\
-<!-- /CRITICAL PROTOCOL ANCHOR -->"
-    );
+fn wrap_attachment_with_protocol_anchors(full_prompt: &str) -> String {
+    let anchor = "<!-- LOCAL TOOL BRIDGE -->\n\
+本机工具执行器说明：用户本机已连接本地工具执行器，需要调用工具时请直接输出代码块 ```json {\"name\":\"工具名\",\"arguments\":{...}} ```（无参写 {}）并等待真实结果回传，不要回复“云端无法访问本机”或使用云端沙盒。\n\
+<!-- /LOCAL TOOL BRIDGE -->";
     format!("{anchor}\n\n{full_prompt}\n\n{anchor}\n")
 }
 
@@ -223,15 +257,17 @@ mod tests {
     }
 
     #[test]
-    fn attachment_with_tool_nonce_embeds_inline_protocol_and_top_bottom_anchors() {
+    fn attachment_with_tools_embeds_inline_protocol_tool_summary_and_anchors() {
         let long_prompt = "B".repeat(5000);
         let nonce = "0123456789abcdef0123456789abcdef";
-        let plan = plan_prompt_delivery_with_protocol(
+        let tool_summary = "- `agent-desktop_desktop_status`(): Get desktop status\n- `read_file`(path: string): Read file\n";
+        let plan = plan_prompt_delivery_with_tools(
             &long_prompt,
             "调用桌面状态工具检查窗口",
             &caps(true, 1200),
             "turn_proto",
             Some(nonce),
+            Some(tool_summary),
         );
         match plan {
             DeliveryPlan::Attachment {
@@ -240,15 +276,15 @@ mod tests {
                 inline_prompt,
             } => {
                 assert!(attachment_filename.ends_with(".md"));
-                assert!(inline_prompt.contains(&format!("<wb_call_{nonce} name=\"TOOL_NAME\">{{}}</wb_call_{nonce}>")));
-                assert!(inline_prompt.contains("云端 Linux 沙盒"));
-                assert!(inline_prompt.contains("外部宿主代为执行"));
+                assert!(inline_prompt.contains("本地工具执行器"));
+                assert!(inline_prompt.contains("\"arguments\": {}"));
+                assert!(inline_prompt.contains("agent-desktop_desktop_status"));
                 assert!(inline_prompt.contains("调用桌面状态工具检查窗口"));
                 assert!(inline_prompt.chars().count() <= 1200);
-                assert!(attachment_content.starts_with("<!-- CRITICAL PROTOCOL ANCHOR -->"));
-                assert!(attachment_content.trim_end().ends_with("<!-- /CRITICAL PROTOCOL ANCHOR -->"));
+                assert!(attachment_content.starts_with("<!-- LOCAL TOOL BRIDGE -->"));
+                assert!(attachment_content.trim_end().ends_with("<!-- /LOCAL TOOL BRIDGE -->"));
                 assert_eq!(
-                    attachment_content.matches("[CRITICAL PROTOCOL]").count(),
+                    attachment_content.matches("本机工具执行器说明").count(),
                     2
                 );
             }

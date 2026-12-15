@@ -282,6 +282,14 @@ impl CdpSession {
         }
     }
 
+    /// 将当前标签页置前，避免新建后台标签页受浏览器节流影响而无法聚焦或提交
+    pub async fn bring_to_front(&self) -> Result<(), TransportError> {
+        let _ = self
+            .call_with_timeout("Page.bringToFront", json!({}), Duration::from_secs(3))
+            .await?;
+        Ok(())
+    }
+
     /// 轻量健康探活：验证当前 CDP WebSocket 与主 Frame JS 引擎响应正常
     pub async fn is_alive(&self) -> bool {
         let params = json!({

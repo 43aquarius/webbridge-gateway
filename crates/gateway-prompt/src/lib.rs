@@ -3,7 +3,10 @@ use gateway_core::{
 };
 use serde_json::Value;
 
-/// 将 CanonicalRequest 编译为发送给网页版的提示词文本（含 128-bit Nonce 工具协议）
+/// 将 CanonicalRequest 编译为发送给网页版的提示词文本
+///
+/// 采用协作式自然语境 + 通用围栏代码块 JSON 工具调用格式（不绑定特定代码块名），
+/// 避免与网页端模型自带安全规则冲突，同时保持对 `<wb_call_...>` 与 DSML 的解析兼容。
 pub fn compile_full_prompt(req: &CanonicalRequest, nonce: &str) -> String {
     let mut out = String::new();
 
@@ -36,7 +39,7 @@ pub fn compile_full_prompt(req: &CanonicalRequest, nonce: &str) -> String {
     out
 }
 
-/// 仅渲染增量消息（供同 Tab 续写复用）
+/// 仅渲染增量消息（供同 Tab 续写复用；无工具提醒的兼容入口）
 pub fn compile_delta_messages(messages: &[CanonicalMessage], nonce: &str) -> String {
     let mut out = String::new();
     for msg in messages {
@@ -46,47 +49,142 @@ pub fn compile_delta_messages(messages: &[CanonicalMessage], nonce: &str) -> Str
     out
 }
 
-/// 生成紧凑工具协议说明（原始 JSON Schema 仍完整保存在 ToolDef 中供解析后严格校验）
+/// 渲染增量消息，并在启用工具时附带轻量协作提醒与可用工具名索引，
+/// 防止网页版长对话（尤其是首轮走附件后）在第 2 轮起遗忘工具调用格式与工具名。
+pub fn compile_delta_messages_with_tools(
+    messages: &[CanonicalMessage],
+    tools: &[ToolDef],
+    allow_tools: bool,
+    allow_parallel: bool,
+    nonce: &str,
+) -> String {
+    let mut out = compile_delta_messages(messages, nonce);
+    if allow_tools && !tools.is_empty() {
+        let tool_names = compile_compact_tool_names(tools, 800);
+        let parallel_note = if allow_parallel {
+            "如需连续调用多个工具，可输出多个代码块或 JSON 数组。"
+        } else {
+            "每轮最多调用 1 个工具。"
+        };
+        out.push_str(&format!(
+            "\n（本机工具执行器已就绪：需要操作本机或调用工具时，请直接输出代码块 ```json\\n{{\"name\":\"工具名\",\"arguments\":{{...}}}}\\n```，无参写 `\"arguments\":{{}}`，不要输出多余解释；我会在本机真实执行并立即把结果发回给你。{parallel_note}可用工具：{tool_names}）\n"
+        ));
+    }
+    out
+}
+
+/// 生成紧凑工具签名清单（供附件内联引导词直接内嵌，避免网页端漏读附件中的工具定义）
+pub fn compile_compact_tool_signatures(tools: &[ToolDef], max_chars: usize) -> String {
+    if tools.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut included = 0usize;
+
+    for t in tools {
+        let strict_note = if t
+            .input_schema
+            .get("additionalProperties")
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            " [strict]"
+        } else {
+            ""
+        };
+        let raw_note = if t.raw_text_mode { " [raw_text]" } else { "" };
+        let sig = compact_schema_signature(&t.input_schema);
+        let desc = truncate_single_line(t.description.lines().next().unwrap_or("").trim(), 72);
+        let line = if desc.is_empty() {
+            format!("- `{name}`({sig}){strict_note}{raw_note}\n", name = t.name)
+        } else {
+            format!(
+                "- `{name}`({sig}){strict_note}{raw_note}: {desc}\n",
+                name = t.name
+            )
+        };
+        let line_chars = line.chars().count();
+        if used + line_chars > max_chars {
+            let remaining = tools.len().saturating_sub(included);
+            if remaining > 0 {
+                let tail = format!("（其余 {remaining} 个工具见附件）\n");
+                if used + tail.chars().count() <= max_chars + 32 {
+                    out.push_str(&tail);
+                }
+            }
+            break;
+        }
+        out.push_str(&line);
+        used += line_chars;
+        included += 1;
+    }
+
+    out
+}
+
+/// 生成逗号分隔的紧凑工具名列表（供 delta 续轮轻量提醒）
+pub fn compile_compact_tool_names(tools: &[ToolDef], max_chars: usize) -> String {
+    if tools.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (idx, t) in tools.iter().enumerate() {
+        let sep = if idx == 0 { "" } else { ", " };
+        let candidate_len = out.chars().count() + sep.chars().count() + t.name.chars().count();
+        if candidate_len > max_chars {
+            let remaining = tools.len().saturating_sub(idx);
+            if remaining > 0 {
+                out.push_str(&format!(" 等（共 {} 个）", tools.len()));
+            }
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&t.name);
+    }
+    out
+}
+
+/// 生成协作式工具调用说明（采用普通围栏代码块 JSON，不要求特定代码块名称）
 pub fn compile_tool_protocol(
     tools: &[ToolDef],
     tool_choice: &ToolChoice,
     allow_parallel: bool,
-    nonce: &str,
+    _nonce: &str,
 ) -> String {
-    let open_tag = format!("<wb_call_{nonce} name=\"TOOL_NAME\">");
-    let close_tag = format!("</wb_call_{nonce}>");
-
     let mut s = String::new();
-    s.push_str("## Tool Calling Protocol\n");
-    s.push_str("When you need to invoke a tool, emit one or more blocks using this EXACT tag format:\n");
-    s.push_str(&format!("{open_tag}\n{{\"arg\": \"value\"}}\n{close_tag}\n"));
-    s.push_str(&format!("For zero-argument tools, emit `{{}}` inside the tag: {open_tag}{{}}{close_tag}\n"));
-    s.push_str("Rules:\n");
-    s.push_str("- Do NOT use the web UI's built-in persona, cloud Linux sandbox, code interpreter, or web search; all local tools are executed by the external host on your behalf.\n");
-    s.push_str("- Output ONLY valid JSON inside the tag (use `{}` for zero-argument tools, unless marked [raw_text]).\n");
-    s.push_str("- Do NOT add extra keys when a tool is marked [strict: no extra keys].\n");
+    s.push_str("## 本地工具执行环境说明\n");
+    s.push_str("我本机运行着一个本地工具执行器，可以直接执行下方列出的全部本机工具和 MCP 工具。\n");
+    s.push_str("你不需要自己在云端尝试访问本地文件或命令行；凡是需要调用本机工具时，请直接输出一个代码块（例如 ```json 或 ```），我会在本机真实执行，并在下一轮立刻把真实执行结果发回给你。\n\n");
+    s.push_str("调用格式示例（代码块内放合法 JSON；无参工具写 `\"arguments\": {}`）：\n");
+    s.push_str("```json\n{\"name\": \"TOOL_NAME\", \"arguments\": {\"key\": \"value\"}}\n```\n");
+    s.push_str("无参工具示例：\n");
+    s.push_str("```json\n{\"name\": \"TOOL_NAME\", \"arguments\": {}}\n```\n\n");
+    s.push_str("协作规则：\n");
+    s.push_str("- 需要调用工具时，直接输出代码块并等待我回传结果，代码块外尽量不要写多余说明，也不要编造工具输出。\n");
+    s.push_str("- 请勿回复“云端无法访问本机”或使用网页端自带云端沙盒；你输出的调用代码块会由我的本地客户端真实执行。\n");
+    s.push_str("- 标注 [strict: no extra keys] 的工具请严格按参数列表传参，不要添加额外字段。\n");
     if allow_parallel {
-        s.push_str("- Batch independent read/search tool calls into multiple consecutive blocks in a single reply.\n");
+        s.push_str("- 可在同一次回复中输出多个代码块或 JSON 数组来批量调用独立工具。\n");
     } else {
-        s.push_str("- Emit AT MOST ONE tool call block per reply.\n");
+        s.push_str("- 每次回复最多调用 1 个工具。\n");
     }
-    s.push_str("- After emitting tool call blocks, stop immediately and wait for tool results; never fabricate tool output.\n");
 
     match tool_choice {
-        ToolChoice::Required => s.push_str("- You MUST invoke at least one tool in this turn.\n"),
+        ToolChoice::Required => s.push_str("- 本轮必须至少调用 1 个工具。\n"),
         ToolChoice::Named { name } => {
-            s.push_str(&format!("- You MUST invoke the tool `{name}` in this turn.\n"));
+            s.push_str(&format!("- 本轮必须调用工具 `{name}`。\n"));
         }
         ToolChoice::AllowedSet { names } => {
             s.push_str(&format!(
-                "- Only these tools are allowed in this turn: {}.\n",
+                "- 本轮仅允许调用以下工具：{}。\n",
                 names.join(", ")
             ));
         }
         ToolChoice::Auto | ToolChoice::None => {}
     }
 
-    s.push_str("\nAvailable Tools:\n");
+    s.push_str("\n可用工具列表：\n");
     for t in tools {
         let strict_note = if t
             .input_schema
@@ -140,7 +238,58 @@ fn compact_schema_signature(schema: &Value) -> String {
     parts.join(", ")
 }
 
-fn render_message(msg: &CanonicalMessage, nonce: &str) -> String {
+fn truncate_single_line(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn render_message(msg: &CanonicalMessage, _nonce: &str) -> String {
+    if msg.role == Role::Tool {
+        let mut out = String::new();
+        for part in &msg.parts {
+            match part {
+                ContentPart::ToolResult {
+                    name,
+                    content_blocks,
+                    is_error,
+                    ..
+                } => {
+                    let status = if *is_error { "失败" } else { "成功" };
+                    let tool_name = name.as_deref().unwrap_or("tool");
+                    out.push_str(&format!(
+                        "我已在本地执行了工具 `{tool_name}`（{status}），真实返回结果如下：\n"
+                    ));
+                    for blk in content_blocks {
+                        match blk {
+                            ToolResultBlock::Text { text } => {
+                                out.push_str(text);
+                                out.push('\n');
+                            }
+                            ToolResultBlock::ImageBase64 { mime, .. } => {
+                                out.push_str(&format!("[图片结果: {mime}]\n"));
+                            }
+                            ToolResultBlock::Opaque { raw } => {
+                                out.push_str(&raw.to_string());
+                                out.push('\n');
+                            }
+                        }
+                    }
+                    out.push_str("请基于以上真实结果继续。\n");
+                }
+                ContentPart::Text { text, .. } => {
+                    out.push_str(text);
+                    out.push('\n');
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
+
     let role_tag = match msg.role {
         Role::Developer => "[DEVELOPER]",
         Role::User => "[USER]",
@@ -164,20 +313,24 @@ fn render_message(msg: &CanonicalMessage, nonce: &str) -> String {
                 arguments_raw,
                 ..
             } => {
-                out.push_str(&format!(
-                    "<wb_call_{nonce} name=\"{name}\">\n{arguments_raw}\n</wb_call_{nonce}>\n"
-                ));
+                let args_val: Value = serde_json::from_str(arguments_raw)
+                    .unwrap_or_else(|_| Value::String(arguments_raw.clone()));
+                let payload = serde_json::json!({
+                    "name": name,
+                    "arguments": args_val,
+                });
+                out.push_str(&format!("```json\n{}\n```\n", payload));
             }
             ContentPart::ToolResult {
-                call_id,
                 name,
                 content_blocks,
                 is_error,
+                ..
             } => {
-                let status = if *is_error { "error" } else { "ok" };
-                let tool_name = name.as_deref().unwrap_or("unknown");
+                let status = if *is_error { "失败" } else { "成功" };
+                let tool_name = name.as_deref().unwrap_or("tool");
                 out.push_str(&format!(
-                    "<wb_result call_id=\"{call_id}\" name=\"{tool_name}\" status=\"{status}\">\n"
+                    "本地工具 `{tool_name}` 执行结果（{status}）：\n"
                 ));
                 for blk in content_blocks {
                     match blk {
@@ -186,7 +339,7 @@ fn render_message(msg: &CanonicalMessage, nonce: &str) -> String {
                             out.push('\n');
                         }
                         ToolResultBlock::ImageBase64 { mime, .. } => {
-                            out.push_str(&format!("[image attachment: {mime}]\n"));
+                            out.push_str(&format!("[图片结果: {mime}]\n"));
                         }
                         ToolResultBlock::Opaque { raw } => {
                             out.push_str(&raw.to_string());
@@ -194,7 +347,6 @@ fn render_message(msg: &CanonicalMessage, nonce: &str) -> String {
                         }
                     }
                 }
-                out.push_str("</wb_result>\n");
             }
             ContentPart::Thinking { .. }
             | ContentPart::RedactedThinking { .. }
@@ -224,26 +376,87 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn sample_tools() -> Vec<ToolDef> {
+        vec![
+            ToolDef {
+                name: "read_file".into(),
+                description: "Read a file from disk".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "offset": { "type": "integer" }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+                raw_text_mode: false,
+            },
+            ToolDef {
+                name: "agent-desktop_desktop_status".into(),
+                description: "Get desktop status".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {}
+                }),
+                raw_text_mode: false,
+            },
+        ]
+    }
+
     #[test]
     fn preserves_strict_no_extra_keys_hint() {
-        let tools = vec![ToolDef {
-            name: "read_file".into(),
-            description: "Read a file from disk".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "offset": { "type": "integer" }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }),
-            raw_text_mode: false,
-        }];
-        let prompt = compile_tool_protocol(&tools, &ToolChoice::Auto, true, "0123456789abcdef0123456789abcdef");
+        let tools = sample_tools();
+        let prompt = compile_tool_protocol(
+            &tools,
+            &ToolChoice::Auto,
+            true,
+            "0123456789abcdef0123456789abcdef",
+        );
         assert!(prompt.contains("[strict: no extra keys]"));
         assert!(prompt.contains("path: string"));
         assert!(prompt.contains("offset?: integer"));
-        assert!(prompt.contains("wb_call_0123456789abcdef0123456789abcdef"));
+        assert!(prompt.contains("\"name\": \"TOOL_NAME\""));
+        assert!(prompt.contains("\"arguments\": {}"));
+    }
+
+    #[test]
+    fn delta_messages_include_tool_reminder_and_natural_tool_result() {
+        let tools = sample_tools();
+        let msgs = vec![
+            CanonicalMessage {
+                role: Role::Tool,
+                parts: vec![ContentPart::ToolResult {
+                    call_id: "call_1".into(),
+                    name: Some("agent-desktop_desktop_status".into()),
+                    content_blocks: vec![ToolResultBlock::Text {
+                        text: "{\"ok\":true}".into(),
+                    }],
+                    is_error: false,
+                }],
+                item_meta: None,
+            },
+            CanonicalMessage {
+                role: Role::User,
+                parts: vec![ContentPart::Text {
+                    text: "继续检查桌面窗口".into(),
+                    citations: Vec::new(),
+                }],
+                item_meta: None,
+            },
+        ];
+        let delta = compile_delta_messages_with_tools(&msgs, &tools, true, true, "abc");
+        assert!(delta.contains("我已在本地执行了工具 `agent-desktop_desktop_status`（成功）"));
+        assert!(delta.contains("继续检查桌面窗口"));
+        assert!(delta.contains("本机工具执行器已就绪"));
+        assert!(delta.contains("read_file, agent-desktop_desktop_status"));
+    }
+
+    #[test]
+    fn compact_tool_signatures_respects_budget() {
+        let tools = sample_tools();
+        let sigs = compile_compact_tool_signatures(&tools, 200);
+        assert!(sigs.contains("`read_file`(") && sigs.contains("path: string") && sigs.contains("offset?: integer"));
+        assert!(sigs.contains("`agent-desktop_desktop_status`()"));
     }
 }

@@ -8,11 +8,13 @@ const DSML_OPEN_FULL: &str = "<｜DSML｜";
 const DSML_OPEN_ASCII: &str = "<|DSML|";
 const DSML_CLOSE_FULL: &str = "</｜DSML｜";
 const DSML_CLOSE_ASCII: &str = "</|DSML|";
+const CODE_FENCE_PREFIX: &str = "```";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TagStyle {
     WbCall,
     Dsml,
+    CodeFence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,11 @@ enum ParserState {
         index: usize,
         raw_header: String,
     },
+    CodeFenceOpen,
+    CodeFenceBody {
+        fence_ticks: usize,
+        raw_open: String,
+    },
 }
 
 struct CompiledTool {
@@ -35,9 +42,12 @@ struct CompiledTool {
     validator: Option<Validator>,
 }
 
-/// 四态流式增量工具调用解析器：
-/// - 支持 128-bit Nonce 分隔标签 `<wb_call_<nonce> name="...">...</wb_call_<nonce>>`
-/// - 支持 DeepSeek 网页端原生 DSML 标签 `<｜DSML｜function_calls>` / `<｜DSML｜ calls>` / `<｜DSML｜invoke name="...">...</｜DSML｜invoke>`（兼容全角 `｜` 与半角 `|`、`<｜DSML｜parameter>` 与内联 JSON）
+/// 流式增量工具调用解析器：
+/// - 通用围栏代码块识别：支持任意语言标记（` ``` `、` ```json `、` ```tool `、` ```js `、` `````` ` 等）与行内起围栏，
+///   仅当代码块内容匹配已声明工具调用（JSON 对象/数组/多对象、`await tool({...})` 或嵌套标签）时作为工具调用执行，
+///   普通代码片段原样作为正文透传，零误判
+/// - 兼容 128-bit Nonce 分隔标签 `<wb_call_<nonce> name="...">...</wb_call_<nonce>>`
+/// - 兼容 DeepSeek 网页端原生 DSML 标签 `<｜DSML｜function_calls>` / `<｜DSML｜ calls>` / `<｜DSML｜invoke name="...">...</｜DSML｜invoke>`
 /// - Prose 尾部做动态前缀 holdback，绝不把半截标签泄露到正文流
 /// - 闭合后使用原始 JSON Schema 严格校验（严禁擅自增删字段）
 /// - 支持 `ToolParsePolicy::FallbackToText`：对未知工具名或异常伪工具调用降级为普通文本
@@ -133,7 +143,10 @@ impl StreamingToolParser {
                             events.push(StreamEvent::TextDelta(prose));
                         }
                         self.buf.drain(..pos);
-                        self.state = ParserState::TagHeader { style };
+                        self.state = match style {
+                            TagStyle::CodeFence => ParserState::CodeFenceOpen,
+                            other => ParserState::TagHeader { style: other },
+                        };
                     } else {
                         let hold = self.max_trailing_prefix_len();
                         let emit_len = self.buf.len() - hold;
@@ -142,6 +155,81 @@ impl StreamingToolParser {
                             self.buf.drain(..emit_len);
                             events.push(StreamEvent::TextDelta(prose));
                         }
+                        break;
+                    }
+                }
+                ParserState::CodeFenceOpen => {
+                    if let Some(nl) = self.buf.find('\n') {
+                        let raw_open = self.buf[..=nl].to_string();
+                        self.buf.drain(..=nl);
+                        let ticks = count_leading_backticks(&raw_open).max(3);
+
+                        // 兼容单行围栏：```{"name":"foo","arguments":{}}```\n
+                        if let Some((inline_body, inline_close)) =
+                            split_single_line_fence(&raw_open, ticks)
+                        {
+                            self.state = ParserState::Prose;
+                            let out = self.process_closed_code_fence(
+                                &raw_open,
+                                &inline_body,
+                                &inline_close,
+                                true,
+                            )?;
+                            events.extend(out);
+                            continue;
+                        }
+
+                        self.state = ParserState::CodeFenceBody {
+                            fence_ticks: ticks,
+                            raw_open,
+                        };
+                    } else if self.buf.len() > 256 {
+                        // 单行过长且未换行：若行尾已闭合则立即处理，否则按普通文本释放
+                        let ticks = count_leading_backticks(&self.buf).max(3);
+                        if let Some((inline_body, inline_close)) =
+                            split_single_line_fence(&self.buf, ticks)
+                        {
+                            let raw_all = std::mem::take(&mut self.buf);
+                            self.state = ParserState::Prose;
+                            let out = self.process_closed_code_fence(
+                                &raw_all,
+                                &inline_body,
+                                &inline_close,
+                                true,
+                            )?;
+                            events.extend(out);
+                            continue;
+                        }
+                        let raw = std::mem::take(&mut self.buf);
+                        events.push(StreamEvent::TextDelta(raw));
+                        self.state = ParserState::Prose;
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                ParserState::CodeFenceBody {
+                    fence_ticks,
+                    raw_open,
+                } => {
+                    let fence_ticks = *fence_ticks;
+                    if let Some((body_end, close_end)) =
+                        find_closing_code_fence(&self.buf, fence_ticks)
+                    {
+                        let body = self.buf[..body_end].to_string();
+                        let raw_close = self.buf[body_end..close_end].to_string();
+                        self.buf.drain(..close_end);
+                        let raw_open = raw_open.clone();
+                        self.state = ParserState::Prose;
+
+                        let out = self.process_closed_code_fence(
+                            &raw_open,
+                            &body,
+                            &raw_close,
+                            false,
+                        )?;
+                        events.extend(out);
+                    } else {
                         break;
                     }
                 }
@@ -239,6 +327,7 @@ impl StreamingToolParser {
                             .find(&self.close_tag)
                             .map(|pos| (pos, pos + self.close_tag.len())),
                         TagStyle::Dsml => find_dsml_invoke_close(&self.buf),
+                        TagStyle::CodeFence => None,
                     };
 
                     if let Some((close_start, close_end)) = close_span {
@@ -255,6 +344,7 @@ impl StreamingToolParser {
                         let normalized_payload = match style {
                             TagStyle::WbCall => raw_payload.clone(),
                             TagStyle::Dsml => dsml_payload_to_json(&raw_payload),
+                            TagStyle::CodeFence => raw_payload.clone(),
                         };
 
                         match self.validate_payload(&name, &normalized_payload) {
@@ -291,6 +381,93 @@ impl StreamingToolParser {
         Ok(events)
     }
 
+    fn process_closed_code_fence(
+        &mut self,
+        raw_open: &str,
+        body: &str,
+        raw_close: &str,
+        raw_open_is_full: bool,
+    ) -> Result<Vec<StreamEvent>, TransportError> {
+        let full_raw = if raw_open_is_full {
+            raw_open.to_string()
+        } else {
+            format!("{raw_open}{body}{raw_close}")
+        };
+
+        // 1) 若代码块内部包裹了 <wb_call_...> 或 DSML 标签，优先解析内部标签
+        if body.contains(&self.open_prefix)
+            || body.contains(DSML_OPEN_FULL)
+            || body.contains(DSML_OPEN_ASCII)
+        {
+            let mut extracted = Vec::new();
+            extract_embedded_tag_calls(
+                body,
+                &self.open_prefix,
+                &self.close_tag,
+                &self.tools,
+                &mut extracted,
+            );
+            if !extracted.is_empty() {
+                return self.emit_extracted_calls(extracted, &full_raw);
+            }
+        }
+
+        // 2) 通用代码块识别：JSON 对象 / JSON 数组 / 多 JSON 对象 / 函数调用形态
+        let extracted = extract_fenced_tool_calls(body, &self.tools);
+        if extracted.is_empty() {
+            // 非工具调用的普通代码块：原样作为正文透传，零误判
+            return Ok(vec![StreamEvent::TextDelta(full_raw)]);
+        }
+
+        self.emit_extracted_calls(extracted, &full_raw)
+    }
+
+    fn emit_extracted_calls(
+        &mut self,
+        calls: Vec<(String, String)>,
+        full_raw: &str,
+    ) -> Result<Vec<StreamEvent>, TransportError> {
+        let mut events = Vec::new();
+        for (name, args_raw) in calls {
+            if !self.allow_parallel && self.next_tool_index >= 1 {
+                if self.policy == ToolParsePolicy::FallbackToText {
+                    if events.is_empty() {
+                        events.push(StreamEvent::TextDelta(full_raw.to_string()));
+                    }
+                    break;
+                }
+                return Err(TransportError::ParseFailed(
+                    "parallel_tool_calls is disabled, but model emitted multiple calls".into(),
+                ));
+            }
+            match self.validate_payload(&name, &args_raw) {
+                Ok(validated_args) => {
+                    let index = self.next_tool_index;
+                    self.next_tool_index += 1;
+                    let call_id = format!("call_{}", Uuid::new_v4().simple());
+                    events.push(StreamEvent::ToolCallStart {
+                        index,
+                        id: call_id,
+                        name,
+                    });
+                    events.push(StreamEvent::ToolCallArgsDelta {
+                        index,
+                        delta: validated_args,
+                    });
+                    events.push(StreamEvent::ToolCallEnd { index });
+                }
+                Err(err) => {
+                    if self.policy == ToolParsePolicy::FallbackToText {
+                        events.push(StreamEvent::TextDelta(full_raw.to_string()));
+                        return Ok(events);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(events)
+    }
+
     fn find_earliest_tag_start(&self) -> Option<(usize, TagStyle)> {
         let candidates = [
             (self.open_prefix.as_str(), TagStyle::WbCall),
@@ -298,6 +475,7 @@ impl StreamingToolParser {
             (DSML_OPEN_ASCII, TagStyle::Dsml),
             (DSML_CLOSE_FULL, TagStyle::Dsml),
             (DSML_CLOSE_ASCII, TagStyle::Dsml),
+            (CODE_FENCE_PREFIX, TagStyle::CodeFence),
         ];
         let mut best: Option<(usize, TagStyle)> = None;
         for (needle, style) in candidates {
@@ -319,6 +497,7 @@ impl StreamingToolParser {
             DSML_OPEN_ASCII,
             DSML_CLOSE_FULL,
             DSML_CLOSE_ASCII,
+            CODE_FENCE_PREFIX,
         ]
         .into_iter()
         .map(|p| trailing_prefix_len(&self.buf, p))
@@ -326,8 +505,8 @@ impl StreamingToolParser {
         .unwrap_or(0)
     }
 
-    /// 流正常结束时冲刷剩余缓冲区；Strict 模式下若处于未闭合工具块则显式报错，
-    /// FallbackToText 模式下将未闭合缓冲降级为普通文本。
+    /// 流正常结束时冲刷剩余缓冲区；Strict 模式下若处于未闭合 XML/DSML 工具块则显式报错，
+    /// 未闭合围栏代码块先尝试提取合法工具调用，不匹配则按普通文本透传。
     pub fn finish(&mut self) -> Result<Vec<StreamEvent>, TransportError> {
         let mut events = Vec::new();
         let state = std::mem::replace(&mut self.state, ParserState::Prose);
@@ -337,6 +516,27 @@ impl StreamingToolParser {
                     events.push(StreamEvent::TextDelta(std::mem::take(&mut self.buf)));
                 }
                 Ok(events)
+            }
+            ParserState::CodeFenceOpen => {
+                let raw = std::mem::take(&mut self.buf);
+                if raw.is_empty() {
+                    return Ok(events);
+                }
+                let ticks = count_leading_backticks(&raw).max(3);
+                if let Some((inline_body, inline_close)) = split_single_line_fence(&raw, ticks) {
+                    return self.process_closed_code_fence(&raw, &inline_body, &inline_close, true);
+                }
+                events.push(StreamEvent::TextDelta(raw));
+                Ok(events)
+            }
+            ParserState::CodeFenceBody {
+                fence_ticks,
+                raw_open,
+            } => {
+                let rest = std::mem::take(&mut self.buf);
+                // 兼容末尾恰好以闭合反引号结束且无尾随换行的情形
+                let (body, raw_close) = strip_trailing_fence_at_eof(&rest, fence_ticks);
+                self.process_closed_code_fence(&raw_open, body, raw_close, false)
             }
             ParserState::TagHeader { .. } => {
                 if self.policy == ToolParsePolicy::FallbackToText {
@@ -407,6 +607,318 @@ impl StreamingToolParser {
 
         serde_json::to_string(&parsed)
             .map_err(|e| TransportError::ParseFailed(format!("re-serialize failed: {e}")))
+    }
+}
+
+fn count_leading_backticks(s: &str) -> usize {
+    s.bytes().take_while(|&b| b == b'`').count()
+}
+
+/// 检查单行围栏（如 ```{"name":"foo","arguments":{}}```\n）
+fn split_single_line_fence(line: &str, ticks: usize) -> Option<(String, String)> {
+    let trimmed_line = line.trim_end_matches(['\r', '\n']);
+    if trimmed_line.len() < ticks * 2 {
+        return None;
+    }
+    let after_open = &trimmed_line[ticks..];
+    let close_marker = "`".repeat(ticks);
+    let close_pos = after_open.rfind(&close_marker)?;
+    // 确保 close_pos 之后只剩反引号或空白
+    let tail = &after_open[close_pos + ticks..];
+    if !tail.chars().all(|c| c == '`' || c.is_whitespace()) {
+        return None;
+    }
+    let inner = after_open[..close_pos].trim();
+    if inner.is_empty() {
+        return None;
+    }
+    // 跳过可能紧跟在开围栏后的语言名（仅当后面有空格且紧跟 `{`/`[`/`<`）
+    let body = if inner.starts_with('{') || inner.starts_with('[') || inner.starts_with('<') {
+        inner.to_string()
+    } else if let Some(ws) = inner.find(char::is_whitespace) {
+        let rest = inner[ws..].trim_start();
+        if rest.starts_with('{') || rest.starts_with('[') || rest.starts_with('<') {
+            rest.to_string()
+        } else {
+            inner.to_string()
+        }
+    } else {
+        inner.to_string()
+    };
+    Some((body, after_open[close_pos..].to_string()))
+}
+
+/// 在 CodeFenceBody 缓冲区中查找闭合围栏，返回 (body_end, close_end)
+fn find_closing_code_fence(buf: &str, fence_ticks: usize) -> Option<(usize, usize)> {
+    let close_marker = "`".repeat(fence_ticks);
+    let mut offset = 0;
+    while offset < buf.len() {
+        let slice = &buf[offset..];
+        let Some(nl_rel) = slice.find('\n') else {
+            break;
+        };
+        let line_end = offset + nl_rel + 1;
+        let line = &buf[offset..offset + nl_rel];
+        let trimmed = line.trim();
+
+        // 1) 独立闭合行：``` 或 ``````
+        if trimmed.starts_with(&close_marker)
+            && trimmed
+                .bytes()
+                .all(|b| b == b'`' || b == b' ' || b == b'\t' || b == b'\r')
+        {
+            return Some((offset, line_end));
+        }
+
+        // 2) 行尾紧跟闭合反引号：如 `{"name":"x","arguments":{}}``` `
+        if let Some(pos) = line.rfind(&close_marker) {
+            let after = &line[pos + fence_ticks..];
+            if after.chars().all(|c| c == '`' || c.is_whitespace()) {
+                let before = line[..pos].trim_end();
+                if before.ends_with('}') || before.ends_with(']') || before.ends_with(')') || before.ends_with('>') {
+                    return Some((offset + pos, line_end));
+                }
+            }
+        }
+
+        offset = line_end;
+    }
+    None
+}
+
+fn strip_trailing_fence_at_eof(rest: &str, fence_ticks: usize) -> (&str, &str) {
+    let close_marker = "`".repeat(fence_ticks);
+    let trimmed_end = rest.trim_end();
+    if let Some(pos) = trimmed_end.rfind(&close_marker) {
+        let after = &trimmed_end[pos + fence_ticks..];
+        if after.chars().all(|c| c == '`') {
+            return (&rest[..pos], &rest[pos..]);
+        }
+    }
+    (rest, "")
+}
+
+/// 从任意围栏代码块正文中提取已声明的工具调用（零误判：工具名必须在 `tools` 白名单中）
+fn extract_fenced_tool_calls(
+    body: &str,
+    tools: &HashMap<String, CompiledTool>,
+) -> Vec<(String, String)> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || tools.is_empty() {
+        return Vec::new();
+    }
+
+    // 1) 尝试解析为单个 JSON / JSON 数组 / 多个连续 JSON 对象（含尾随逗号容错）
+    let mut json_calls = extract_json_tool_calls(trimmed, tools);
+    if json_calls.is_empty() {
+        let repaired = minimal_syntax_repair(trimmed);
+        if repaired != trimmed {
+            json_calls = extract_json_tool_calls(&repaired, tools);
+        }
+    }
+    if !json_calls.is_empty() {
+        return json_calls;
+    }
+
+    // 2) 兼容函数调用风格：如 `await read_file({"path": "Cargo.toml"})` 或 `agent-desktop_desktop_status()`
+    extract_fn_style_tool_calls(trimmed, tools)
+}
+
+fn extract_json_tool_calls(
+    src: &str,
+    tools: &HashMap<String, CompiledTool>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let stream = serde_json::Deserializer::from_str(src).into_iter::<Value>();
+    let mut parsed_any_valid_json = false;
+    for item in stream {
+        let Ok(val) = item else {
+            return Vec::new();
+        };
+        parsed_any_valid_json = true;
+        collect_tool_calls_from_value(&val, tools, &mut out);
+    }
+    if parsed_any_valid_json {
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+fn collect_tool_calls_from_value(
+    val: &Value,
+    tools: &HashMap<String, CompiledTool>,
+    out: &mut Vec<(String, String)>,
+) {
+    match val {
+        Value::Array(arr) => {
+            for elem in arr {
+                collect_tool_calls_from_value(elem, tools, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(arr) = map.get("tool_calls").and_then(Value::as_array) {
+                for elem in arr {
+                    collect_tool_calls_from_value(elem, tools, out);
+                }
+                return;
+            }
+            // 支持 OpenAI 风格 {"type":"function","function":{"name":...,"arguments":...}}
+            let target_map = if let Some(func_obj) = map.get("function").and_then(Value::as_object) {
+                func_obj
+            } else {
+                map
+            };
+            let name = target_map
+                .get("name")
+                .or_else(|| target_map.get("tool"))
+                .or_else(|| target_map.get("tool_name"))
+                .or_else(|| target_map.get("toolName"))
+                .or_else(|| target_map.get("function"))
+                .and_then(Value::as_str);
+
+            let Some(name) = name else {
+                return;
+            };
+            if !tools.contains_key(name) {
+                return;
+            }
+
+            let args_val = target_map
+                .get("arguments")
+                .or_else(|| target_map.get("args"))
+                .or_else(|| target_map.get("params"))
+                .or_else(|| target_map.get("parameters"))
+                .or_else(|| target_map.get("input"));
+
+            let args_raw = match args_val {
+                None | Some(Value::Null) => "{}".to_string(),
+                Some(Value::String(s)) => {
+                    if s.trim().is_empty() {
+                        "{}".to_string()
+                    } else {
+                        s.clone()
+                    }
+                }
+                Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+            };
+            out.push((name.to_string(), args_raw));
+        }
+        _ => {}
+    }
+}
+
+/// 兼容代码块内直接写 `await tool_name({...})` 或 `tool_name()`
+fn extract_fn_style_tool_calls(
+    src: &str,
+    tools: &HashMap<String, CompiledTool>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw_line in src.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
+        line = line.trim_end_matches(';').trim();
+        // 剥离 `const x = await ...` / `let x = await ...` / `log(await ...)`
+        if let Some(eq_pos) = line.find('=') {
+            let lhs = line[..eq_pos].trim();
+            if lhs.starts_with("const ") || lhs.starts_with("let ") || lhs.starts_with("var ") {
+                line = line[eq_pos + 1..].trim();
+            }
+        }
+        if let Some(inner) = line.strip_prefix("log(").and_then(|s| s.strip_suffix(')')) {
+            line = inner.trim();
+        }
+        if let Some(rest) = line.strip_prefix("await ") {
+            line = rest.trim();
+        }
+        let Some(lparen) = line.find('(') else {
+            continue;
+        };
+        if !line.ends_with(')') {
+            continue;
+        }
+        let name = line[..lparen].trim();
+        if !tools.contains_key(name) {
+            continue;
+        }
+        let inner_args = line[lparen + 1..line.len() - 1].trim();
+        let args_raw = if inner_args.is_empty() {
+            "{}".to_string()
+        } else {
+            inner_args.to_string()
+        };
+        out.push((name.to_string(), args_raw));
+    }
+    out
+}
+
+/// 提取代码块内部意外包裹的 `<wb_call_...>` 或 `<｜DSML｜invoke>` 标签
+fn extract_embedded_tag_calls(
+    body: &str,
+    open_prefix: &str,
+    close_tag: &str,
+    tools: &HashMap<String, CompiledTool>,
+    out: &mut Vec<(String, String)>,
+) {
+    // 1) <wb_call_...>
+    let mut cursor = 0;
+    while cursor < body.len() {
+        let Some(rel) = body[cursor..].find(open_prefix) else {
+            break;
+        };
+        let start = cursor + rel;
+        let Some(gt_rel) = body[start..].find('>') else {
+            break;
+        };
+        let header = &body[start..=start + gt_rel];
+        let payload_start = start + gt_rel + 1;
+        let Some(close_rel) = body[payload_start..].find(close_tag) else {
+            break;
+        };
+        let payload = &body[payload_start..payload_start + close_rel];
+        if let Some(name) = parse_attr(header, "name") {
+            if tools.contains_key(&name) {
+                out.push((name, payload.to_string()));
+            }
+        }
+        cursor = payload_start + close_rel + close_tag.len();
+    }
+
+    // 2) <｜DSML｜invoke ...>
+    let mut cursor = 0;
+    while cursor < body.len() {
+        let slice = &body[cursor..];
+        let full_pos = slice.find(DSML_OPEN_FULL);
+        let ascii_pos = slice.find(DSML_OPEN_ASCII);
+        let rel = match (full_pos, ascii_pos) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let start = cursor + rel;
+        let Some(gt_rel) = body[start..].find('>') else {
+            break;
+        };
+        let header = &body[start..=start + gt_rel];
+        let payload_start = start + gt_rel + 1;
+        if classify_dsml_header(header) != DsmlHeaderKind::Invoke {
+            cursor = payload_start;
+            continue;
+        }
+        let Some((close_rel_start, close_rel_end)) = find_dsml_invoke_close(&body[payload_start..])
+        else {
+            break;
+        };
+        let raw_payload = &body[payload_start..payload_start + close_rel_start];
+        if let Some(name) = parse_attr(header, "name") {
+            if tools.contains_key(&name) {
+                out.push((name, dsml_payload_to_json(raw_payload)));
+            }
+        }
+        cursor = payload_start + close_rel_end;
     }
 }
 
@@ -692,7 +1204,79 @@ mod tests {
                 }),
                 raw_text_mode: false,
             },
+            ToolDef {
+                name: "agent-desktop_desktop_status".into(),
+                description: "Get desktop status".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+                raw_text_mode: false,
+            },
         ]
+    }
+
+    #[test]
+    fn parses_any_fenced_code_block_language_and_preserves_normal_code_blocks() {
+        let nonce = "9f2a4c8e1b0d7a3f5c6e2d1a8b9c4e7f";
+        let full = concat!(
+            "普通示例保留：\n```rust\nfn main() { println!(\"hi\"); }\n```\n",
+            "非工具 JSON 也保留：\n```json\n{\"hello\": \"world\"}\n```\n",
+            "标准 JSON 块：\n```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"Cargo.toml\"}}\n```\n",
+            "无语言名裸代码块：\n```\n{\"tool\": \"agent-desktop_desktop_status\"}\n```\n",
+            "任意语言名 + JSON 数组 + 行内起围栏：好的```anything id=\"1\"\n[{\"name\": \"grep\", \"params\": {\"pattern\": \"tokio\"}}]\n```\n",
+            "函数调用风格：\n```js\nawait agent-desktop_desktop_status()\n```"
+        );
+
+        let char_boundaries: Vec<usize> = full.char_indices().map(|(i, _)| i).collect();
+        for step in 1..=9 {
+            let mut parser = StreamingToolParser::new(nonce, &sample_tools(), true, true).unwrap();
+            let mut all_events = Vec::new();
+            let mut idx = 0;
+            while idx < char_boundaries.len() {
+                let start = char_boundaries[idx];
+                let next_idx = (idx + step).min(char_boundaries.len());
+                let end = if next_idx < char_boundaries.len() {
+                    char_boundaries[next_idx]
+                } else {
+                    full.len()
+                };
+                all_events.extend(parser.push(&full[start..end]).unwrap());
+                idx = next_idx;
+            }
+            all_events.extend(parser.finish().unwrap());
+
+            let prose: String = all_events
+                .iter()
+                .filter_map(|e| match e {
+                    StreamEvent::TextDelta(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(prose.contains("fn main()"), "normal rust block lost: {prose}");
+            assert!(prose.contains("\"hello\": \"world\""), "normal json block lost: {prose}");
+            assert_eq!(parser.tool_call_count(), 4);
+
+            let calls: Vec<(String, Value)> = {
+                let mut names = Vec::new();
+                let mut args = Vec::new();
+                for ev in &all_events {
+                    match ev {
+                        StreamEvent::ToolCallStart { name, .. } => names.push(name.clone()),
+                        StreamEvent::ToolCallArgsDelta { delta, .. } => {
+                            args.push(serde_json::from_str::<Value>(delta).unwrap());
+                        }
+                        _ => {}
+                    }
+                }
+                names.into_iter().zip(args).collect()
+            };
+            assert_eq!(calls[0], ("read_file".into(), json!({"path": "Cargo.toml"})));
+            assert_eq!(calls[1], ("agent-desktop_desktop_status".into(), json!({})));
+            assert_eq!(calls[2], ("grep".into(), json!({"pattern": "tokio"})));
+            assert_eq!(calls[3], ("agent-desktop_desktop_status".into(), json!({})));
+        }
     }
 
     #[test]
@@ -840,17 +1424,7 @@ mod tests {
     #[test]
     fn empty_wb_call_body_defaults_to_empty_json_object() {
         let nonce = "9f2a4c8e1b0d7a3f5c6e2d1a8b9c4e7f";
-        let tools = vec![ToolDef {
-            name: "agent-desktop_desktop_status".into(),
-            description: "Get desktop status".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            raw_text_mode: false,
-        }];
-        let mut parser = StreamingToolParser::new(nonce, &tools, true, true).unwrap();
+        let mut parser = StreamingToolParser::new(nonce, &sample_tools(), true, true).unwrap();
         let input = format!(
             "<wb_call_{nonce} name=\"agent-desktop_desktop_status\"></wb_call_{nonce}>\n\
              <wb_call_{nonce} name=\"agent-desktop_desktop_status\">   \n  </wb_call_{nonce}>"

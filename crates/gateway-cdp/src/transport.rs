@@ -1,5 +1,5 @@
 use crate::attachment::{
-    extract_latest_turn_instruction, plan_prompt_delivery_with_protocol, DeliveryPlan,
+    extract_latest_turn_instruction, plan_prompt_delivery_with_tools, DeliveryPlan,
 };
 use crate::client::CdpSession;
 use crate::provider::{ProviderPlugin, ProviderTier};
@@ -9,7 +9,7 @@ use gateway_core::{
     TokenAccuracy, ToolChoice, ToolParsePolicy, TransportError,
 };
 use gateway_parser::StreamingToolParser;
-use gateway_prompt::{compile_delta_messages, compile_full_prompt};
+use gateway_prompt::{compile_compact_tool_signatures, compile_delta_messages_with_tools, compile_full_prompt};
 use gateway_session::redact_secrets;
 use serde::Deserialize;
 use serde_json::Value;
@@ -284,6 +284,7 @@ impl CdpWebTransport {
             session.navigate(&plugin.manifest.home_url).await?;
         }
         let state = self.init_session_on_target(plugin, target_id, session).await?;
+        self.wait_new_chat_ready(plugin, &state.session).await;
         *guard = Some(state);
         drop(guard);
         Ok((slot, t0.elapsed().as_millis() as u64))
@@ -501,7 +502,13 @@ impl ModelTransport for CdpWebTransport {
                 if state.seeded_msg_count == 0 || req.messages.len() <= state.seeded_msg_count {
                     compile_full_prompt(&req, &state.nonce)
                 } else {
-                    compile_delta_messages(&req.messages[state.seeded_msg_count..], &state.nonce)
+                    compile_delta_messages_with_tools(
+                        &req.messages[state.seeded_msg_count..],
+                        &req.tools,
+                        allow_tools,
+                        req.parallel_tool_calls.unwrap_or(true),
+                        &state.nonce,
+                    )
                 };
             (
                 Arc::clone(&state.session),
@@ -523,12 +530,20 @@ impl ModelTransport for CdpWebTransport {
 
         let turn_id = req.request_id.clone();
         let latest_instruction = extract_latest_turn_instruction(&req.messages);
-        let delivery = plan_prompt_delivery_with_protocol(
+        let compact_tools = if allow_tools && !req.tools.is_empty() {
+            let max_tool_chars = (plugin.manifest.capabilities.max_turn_inline_chars / 2)
+                .clamp(600, 2800);
+            Some(compile_compact_tool_signatures(&req.tools, max_tool_chars))
+        } else {
+            None
+        };
+        let delivery = plan_prompt_delivery_with_tools(
             &prompt_text,
             &latest_instruction,
             &plugin.manifest.capabilities,
             &turn_id,
             if allow_tools { Some(nonce.as_str()) } else { None },
+            compact_tools.as_deref(),
         );
 
         let mut attach_ready_ms: Option<u64> = None;
@@ -604,6 +619,7 @@ impl ModelTransport for CdpWebTransport {
         };
 
         let mut cdp_rx = session.subscribe();
+        let _ = session.bring_to_front().await;
 
         let prep_js = format!(
             "window.__WB_ACTIVE_TURN_ID__ = {}; (window.__wbFocusInput ? window.__wbFocusInput() : true);",
@@ -649,12 +665,31 @@ impl ModelTransport for CdpWebTransport {
         let provider_id = plugin.manifest.id.clone();
 
         tokio::spawn(async move {
+            const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
             let mut expected_seq: u64 = 1;
             let mut finished = false;
             let mut ttft_ms: Option<u64> = None;
+            let idle_timer = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
+            tokio::pin!(idle_timer);
 
             loop {
                 tokio::select! {
+                    _ = &mut idle_timer => {
+                        warn!(
+                            provider = %provider_id,
+                            turn_id = %turn_id,
+                            ttft_ms = ?ttft_ms,
+                            "Stream idle timeout (120s) reached; aborting stuck turn"
+                        );
+                        let _ = session.eval_in_context(None, "window.__wbClickStop && window.__wbClickStop()").await;
+                        if ttft_ms.is_none() {
+                            *tab_lock_bg.lock().await = None;
+                        }
+                        let _ = tx.send(Err(TransportError::StreamInterrupted(
+                            "stream idle timeout (120s) waiting for provider response".into(),
+                        ))).await;
+                        break;
+                    }
                     _ = cancel.cancelled() => {
                         let _ = session.eval_in_context(None, "window.__wbClickStop && window.__wbClickStop()").await;
                         let _ = tx.send(Err(TransportError::Cancelled)).await;
@@ -712,6 +747,9 @@ impl ModelTransport for CdpWebTransport {
                             break;
                         }
                         expected_seq += 1;
+                        idle_timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT);
 
                         match env.kind.as_str() {
                             "debug_sse" => {

@@ -13,7 +13,7 @@
 
 ### 第 1 步：下载并解压
 
-1. 从仓库右侧 **Releases** 页面下载 Windows 压缩包（例如 `webbridge-v0.1.5-x86_64-pc-windows-msvc.zip`）。
+1. 从仓库右侧 **Releases** 页面下载 Windows 压缩包（例如 `webbridge-v0.1.6-x86_64-pc-windows-msvc.zip`）。
 2. 解压到任意英文路径（例如 `D:\webbridge\`），目录内包含：
    - `webbridge.exe`（主程序）
    - `start.bat`（一键启动脚本）
