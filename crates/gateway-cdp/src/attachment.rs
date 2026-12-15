@@ -148,20 +148,17 @@ fn build_chunked_messages(
         let num = idx + 1;
         if num < total {
             out.push(format!(
-                "[分段传输 {num}/{total} — 请先接收，暂不执行]\n\
-                以下是完整上下文的第 {num}/{total} 部分。请你先记住这段内容，仅回复“收到 {num}/{total}”即可，不要执行任何操作或工具调用，等待第 {total}/{total} 段发完后再统一处理：\n\n\
+                "（内容比较长，我分成 {total} 段发给你，这是第 {num}/{total} 段。请先收下，只需回复“收到 {num}/{total}”，等我发完最后一段再一起处理。）\n\n\
                 {body}"
             ));
         } else if allow_tools {
             out.push(format!(
-                "[分段传输 {total}/{total} — 全部发送完毕，请开始处理]\n\
-                以上共 {total} 段已全部发送完毕。请结合前序分段中的完整上下文、可用工具清单与本段内容，直接完成本轮请求；如需调用本机工具，请直接输出标准 ```json 代码块（无参工具写 \"arguments\": {{}}）：\n\n\
+                "（这是第 {total}/{total} 段，全部内容已经发完了。请结合前面几段和下面这段一起帮我处理；如果需要我在本地窗口执行接口，请直接写出 ```json 代码块，无参数写 \"arguments\": {{}}。）\n\n\
                 {body}"
             ));
         } else {
             out.push(format!(
-                "[分段传输 {total}/{total} — 全部发送完毕，请开始处理]\n\
-                以上共 {total} 段已全部发送完毕，请结合前序分段中的完整上下文，直接完成本轮请求：\n\n\
+                "（这是第 {total}/{total} 段，全部内容已经发完了。请结合前面几段和下面这段一起帮我处理。）\n\n\
                 {body}"
             ));
         }
@@ -369,6 +366,8 @@ mod tests {
             send_button_selector: None,
             attachment_ready_timeout_secs: 15,
             new_chat_ready_timeout_ms: 3000,
+            prompt_profile: None,
+            prompt_template_path: None,
         }
     }
 
@@ -398,10 +397,10 @@ mod tests {
         match plan {
             DeliveryPlan::Chunked(chunks) => {
                 assert!(chunks.len() >= 3);
-                assert!(chunks[0].contains("分段传输 1/"));
-                assert!(chunks[0].contains("暂不执行"));
+                assert!(chunks[0].contains("这是第 1/"));
+                assert!(chunks[0].contains("回复“收到 1/"));
                 let last = chunks.last().unwrap();
-                assert!(last.contains("全部发送完毕"));
+                assert!(last.contains("全部内容已经发完了"));
                 assert!(last.contains("Line 30:"));
                 for c in &chunks {
                     assert!(c.chars().count() <= 1000, "chunk len {} exceeded 1000", c.chars().count());

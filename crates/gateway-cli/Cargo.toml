@@ -14,6 +14,7 @@ clap.workspace = true
 gateway-cdp = { path = "../gateway-cdp" }
 gateway-core = { path = "../gateway-core" }
 gateway-ingress = { path = "../gateway-ingress" }
+gateway-prompt = { path = "../gateway-prompt" }
 gateway-scheduler = { path = "../gateway-scheduler" }
 gateway-session = { path = "../gateway-session" }
 reqwest.workspace = true

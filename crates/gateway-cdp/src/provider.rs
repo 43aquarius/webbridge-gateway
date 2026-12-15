@@ -1,4 +1,5 @@
 use gateway_core::TransportError;
+use gateway_prompt::PromptProfile;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -49,6 +50,10 @@ pub struct ProviderCapabilities {
     pub attachment_ready_timeout_secs: u64,
     #[serde(default = "default_new_chat_ready_timeout_ms")]
     pub new_chat_ready_timeout_ms: u64,
+    #[serde(default)]
+    pub prompt_profile: Option<PromptProfile>,
+    #[serde(default)]
+    pub prompt_template_path: Option<String>,
 }
 
 impl ProviderCapabilities {
@@ -113,6 +118,7 @@ pub struct ProviderPlugin {
     pub manifest: ProviderManifest,
     pub hook_js: String,
     pub input_js: String,
+    pub prompt_template: Option<String>,
     pub dir: PathBuf,
 }
 
@@ -150,10 +156,35 @@ impl ProviderPlugin {
             TransportError::Fatal(format!("failed to read input.js in {}: {e}", dir.display()))
         })?;
 
+        let prompt_template = match manifest
+            .capabilities
+            .prompt_template_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rel) => {
+                let candidate = Path::new(rel);
+                let resolved = if candidate.is_absolute() || candidate.exists() {
+                    candidate.to_path_buf()
+                } else {
+                    dir.join(candidate)
+                };
+                Some(std::fs::read_to_string(&resolved).map_err(|e| {
+                    TransportError::Fatal(format!(
+                        "failed to read prompt_template_path {}: {e}",
+                        resolved.display()
+                    ))
+                })?)
+            }
+            None => None,
+        };
+
         Ok(Self {
             manifest,
             hook_js,
             input_js,
+            prompt_template,
             dir: dir.to_path_buf(),
         })
     }

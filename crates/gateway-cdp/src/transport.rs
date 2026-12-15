@@ -9,7 +9,10 @@ use gateway_core::{
     TokenAccuracy, ToolChoice, ToolParsePolicy, TransportError,
 };
 use gateway_parser::StreamingToolParser;
-use gateway_prompt::{compile_compact_tool_signatures, compile_delta_messages_with_tools, compile_full_prompt};
+use gateway_prompt::{
+    compile_compact_tool_signatures, compile_delta_messages_with_options,
+    compile_full_prompt_with_options, PromptOptions, PromptProfile,
+};
 use gateway_session::redact_secrets;
 use serde::Deserialize;
 use serde_json::Value;
@@ -26,12 +29,14 @@ const BINDING_NAME: &str = "__wbEmit";
 const ISOLATED_WORLD_NAME: &str = "wb_main_bridge";
 const DEFAULT_POOL_SLOT: &str = "__default__";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CdpTransportOptions {
     pub tool_parse_policy: ToolParsePolicy,
     pub debug_unknown_sse: bool,
     pub redact_attachment_secrets: bool,
     pub max_tabs_per_provider: usize,
+    pub prompt_profile_override: Option<PromptProfile>,
+    pub prompt_template_override: Option<String>,
 }
 
 impl Default for CdpTransportOptions {
@@ -41,6 +46,8 @@ impl Default for CdpTransportOptions {
             debug_unknown_sse: false,
             redact_attachment_secrets: true,
             max_tabs_per_provider: 4,
+            prompt_profile_override: None,
+            prompt_template_override: None,
         }
     }
 }
@@ -498,16 +505,29 @@ impl ModelTransport for CdpWebTransport {
                 state.active_session_key = req_session_key.clone();
             }
 
+            let prompt_opts = PromptOptions {
+                profile: self
+                    .options
+                    .prompt_profile_override
+                    .or(plugin.manifest.capabilities.prompt_profile)
+                    .unwrap_or_default(),
+                custom_template: self
+                    .options
+                    .prompt_template_override
+                    .clone()
+                    .or_else(|| plugin.prompt_template.clone()),
+            };
             let text =
                 if state.seeded_msg_count == 0 || req.messages.len() <= state.seeded_msg_count {
-                    compile_full_prompt(&req, &state.nonce)
+                    compile_full_prompt_with_options(&req, &state.nonce, &prompt_opts)
                 } else {
-                    compile_delta_messages_with_tools(
+                    compile_delta_messages_with_options(
                         &req.messages[state.seeded_msg_count..],
                         &req.tools,
                         allow_tools,
                         req.parallel_tool_calls.unwrap_or(true),
                         &state.nonce,
+                        &prompt_opts,
                     )
                 };
             (

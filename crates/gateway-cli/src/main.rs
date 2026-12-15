@@ -16,6 +16,7 @@ use gateway_core::{
 use gateway_ingress::{
     build_router, replay::TurnManager, AppState, IngressConfig, ProviderReloader,
 };
+use gateway_prompt::PromptProfile;
 use gateway_scheduler::{SchedulerConfig, StabilityScheduler};
 use gateway_session::{SessionStore, SnapshotMode, StorageConfig};
 use serde::Deserialize;
@@ -95,6 +96,8 @@ struct FileConfig {
     cdp: CdpSection,
     #[serde(default)]
     parser: ParserSection,
+    #[serde(default)]
+    prompt: PromptSection,
     #[serde(default)]
     session: SessionSection,
     #[serde(default)]
@@ -192,6 +195,27 @@ struct CdpSection {
 struct ParserSection {
     #[serde(default)]
     tool_parse_policy: ToolParsePolicy,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProviderPromptOverride {
+    #[serde(default)]
+    profile: Option<PromptProfile>,
+    #[serde(default)]
+    template_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PromptSection {
+    /// 全局提示词风格覆盖（留空则尊重各 Provider manifest.json 的默认预设，如 yuanbao=scenario、deepseek=standard）
+    #[serde(default)]
+    profile: Option<PromptProfile>,
+    /// 全局自定义提示词模板文件路径（可选）
+    #[serde(default)]
+    template_path: Option<PathBuf>,
+    /// 按 Provider ID 细粒度覆盖，例如 [prompt.providers.yuanbao]
+    #[serde(default)]
+    providers: HashMap<String, ProviderPromptOverride>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,6 +321,98 @@ fn find_profile_lock_files(profile_dir: &Path) -> Vec<String> {
 }
 
 
+fn expand_path_vars(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    let mut expanded = trimmed.to_string();
+    for var in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME", "XDG_DATA_HOME"] {
+        if let Ok(val) = std::env::var(var) {
+            expanded = expanded
+                .replace(&format!("%{var}%"), &val)
+                .replace(&format!("${var}"), &val)
+                .replace(&format!("${{{var}}}"), &val);
+        }
+    }
+    PathBuf::from(expanded)
+}
+
+/// 系统级固定全局默认浏览器 Profile 路径（避免每次换版本或工作目录重复生成 `.webbridge-profile`）
+fn default_global_user_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.trim().is_empty() {
+                return PathBuf::from(local).join("webbridge-gateway").join("profile");
+            }
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join(".webbridge-gateway").join("profile");
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("webbridge-gateway")
+                    .join("profile");
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("webbridge-gateway").join("profile");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("webbridge-gateway")
+                    .join("profile");
+            }
+        }
+    }
+    PathBuf::from("./.webbridge-profile")
+}
+
+/// 解析最终生效的浏览器 Profile 目录，优先级：
+/// 1. CLI `--user-data-dir`
+/// 2. 环境变量 `WEBBRIDGE_USER_DATA_DIR`
+/// 3. `gateway.toml` 中 `[cdp].user_data_dir`
+/// 4. 系统级固定全局默认路径（`%LOCALAPPDATA%\webbridge-gateway\profile` 等）
+fn resolve_user_data_dir(cli_override: Option<&Path>, cfg_override: Option<&Path>) -> PathBuf {
+    if let Some(p) = cli_override {
+        let s = p.to_string_lossy();
+        if !s.trim().is_empty() {
+            return expand_path_vars(&s);
+        }
+    }
+    if let Ok(env_dir) = std::env::var("WEBBRIDGE_USER_DATA_DIR") {
+        if !env_dir.trim().is_empty() {
+            return expand_path_vars(&env_dir);
+        }
+    }
+    if let Some(p) = cfg_override {
+        let s = p.to_string_lossy();
+        if !s.trim().is_empty() {
+            return expand_path_vars(&s);
+        }
+    }
+    default_global_user_data_dir()
+}
+
 fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
@@ -398,10 +514,7 @@ async fn run_probe_check(
     }
 
     // 2) Profile 目录与锁冲突检查
-    let profile_dir = user_data_dir_cli
-        .map(PathBuf::from)
-        .or_else(|| cfg.cdp.user_data_dir.clone())
-        .unwrap_or_else(|| PathBuf::from("./.webbridge-profile"));
+    let profile_dir = resolve_user_data_dir(user_data_dir_cli, cfg.cdp.user_data_dir.as_deref());
     let cdp_ready = is_cdp_ready(&cfg.cdp.debug_base_url).await;
     let lock_files = find_profile_lock_files(&profile_dir);
     if !profile_dir.exists() {
@@ -679,11 +792,14 @@ async fn run_gateway(
     let debug_sse_env = std::env::var("WEBBRIDGE_DEBUG_SSE")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
-    let transport_opts = CdpTransportOptions {
-        tool_parse_policy: cfg.parser.tool_parse_policy,
-        debug_unknown_sse: cfg.cdp.debug_unknown_sse || debug_sse_env,
-        redact_attachment_secrets: cfg.session.redact_attachment_secrets,
-        max_tabs_per_provider: cfg.session.max_tabs_per_provider.max(1),
+    let global_prompt_template = match cfg.prompt.template_path.as_ref() {
+        Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
+            format!(
+                "failed to read [prompt].template_path {}: {e}",
+                path.display()
+            )
+        })?),
+        None => None,
     };
 
     let mut transports: HashMap<String, Arc<dyn ModelTransport>> = HashMap::new();
@@ -691,6 +807,27 @@ async fn run_gateway(
     for (model_id, m) in &cfg.models {
         let pdir = cfg.cdp.provider_dir.join(&m.provider);
         let plugin = ProviderPlugin::load_from_dir(&pdir)?;
+        let prov_override = cfg.prompt.providers.get(&m.provider);
+        let provider_prompt_template = match prov_override.and_then(|o| o.template_path.as_ref()) {
+            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
+                format!(
+                    "failed to read [prompt.providers.{}].template_path {}: {e}",
+                    m.provider,
+                    path.display()
+                )
+            })?),
+            None => global_prompt_template.clone(),
+        };
+        let transport_opts = CdpTransportOptions {
+            tool_parse_policy: cfg.parser.tool_parse_policy,
+            debug_unknown_sse: cfg.cdp.debug_unknown_sse || debug_sse_env,
+            redact_attachment_secrets: cfg.session.redact_attachment_secrets,
+            max_tabs_per_provider: cfg.session.max_tabs_per_provider.max(1),
+            prompt_profile_override: prov_override
+                .and_then(|o| o.profile)
+                .or(cfg.prompt.profile),
+            prompt_template_override: provider_prompt_template,
+        };
         let tr = Arc::new(CdpWebTransport::new_with_options(
             cfg.cdp.debug_base_url.clone(),
             plugin,
@@ -773,8 +910,8 @@ async fn run_gateway(
         cdp = %cfg.cdp.debug_base_url,
         default_model = %default_model,
         models = ?registered_models,
-        tool_parse_policy = ?transport_opts.tool_parse_policy,
-        debug_unknown_sse = transport_opts.debug_unknown_sse,
+        tool_parse_policy = ?cfg.parser.tool_parse_policy,
+        debug_unknown_sse = cfg.cdp.debug_unknown_sse || debug_sse_env,
         "Starting WebBridge Gateway"
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -817,9 +954,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                let profile_dir = user_data_dir
-                    .or_else(|| cfg.cdp.user_data_dir.clone())
-                    .unwrap_or_else(|| PathBuf::from("./.webbridge-profile"));
+                let profile_dir =
+                    resolve_user_data_dir(user_data_dir.as_deref(), cfg.cdp.user_data_dir.as_deref());
                 let browser_override = browser.as_deref().or(cfg.cdp.browser_path.as_deref());
                 ensure_debug_browser(&cfg.cdp.debug_base_url, browser_override, &profile_dir, &urls)
                     .await?;
@@ -972,5 +1108,29 @@ fn extract_nonce(prompt: &str) -> Option<String> {
         Some(token)
     } else {
         None
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_user_data_dir_respects_cli_and_cfg_overrides() {
+        let cli_dir = PathBuf::from("/custom/cli/profile");
+        let cfg_dir = PathBuf::from("/custom/cfg/profile");
+        assert_eq!(
+            resolve_user_data_dir(Some(&cli_dir), Some(&cfg_dir)),
+            cli_dir
+        );
+        if std::env::var_os("WEBBRIDGE_USER_DATA_DIR").is_none() {
+            assert_eq!(resolve_user_data_dir(None, Some(&cfg_dir)), cfg_dir);
+            let default_dir = resolve_user_data_dir(None, None);
+            assert!(
+                default_dir.to_string_lossy().contains("webbridge-gateway")
+                    || default_dir.to_string_lossy().contains(".webbridge-profile")
+            );
+        }
     }
 }

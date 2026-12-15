@@ -1,41 +1,221 @@
 use gateway_core::{
     CanonicalMessage, CanonicalRequest, ContentPart, Role, ToolChoice, ToolDef, ToolResultBlock,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// 将 CanonicalRequest 编译为发送给网页版的提示词文本
-///
-/// 采用协作式自然语境 + 通用围栏代码块 JSON 工具调用格式（不绑定特定代码块名），
-/// 避免与网页端模型自带安全规则冲突，同时保持对 `<wb_call_...>` 与 DSML 的解析兼容。
-pub fn compile_full_prompt(req: &CanonicalRequest, nonce: &str) -> String {
-    let mut out = String::new();
+/// 多套提示词风格预设，适配不同网页模型对工具调用说明的接受度：
+/// - `Standard`: 直白协作版（适合 DeepSeek 等对直接指令配合度高的模型）
+/// - `Scenario`: 场景演绎版（参考 cuckoo-code，以用户求助本地固定接口窗口的自然语境包装，
+///   避免 `## System Instructions` 或“伪装系统指令”措辞触发网页端安全误判，适合元宝/ChatGPT/Claude 等）
+/// - `Compact`: 精简低开销版（减少首轮说明字数）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptProfile {
+    #[default]
+    Standard,
+    Scenario,
+    Compact,
+}
 
-    if !req.system_blocks.is_empty() {
-        out.push_str("## System Instructions\n");
-        for block in &req.system_blocks {
-            if !block.text.trim().is_empty() {
-                out.push_str(block.text.trim());
-                out.push_str("\n\n");
-            }
-        }
+#[derive(Debug, Clone, Default)]
+pub struct PromptOptions {
+    pub profile: PromptProfile,
+    /// 可选自定义模板正文（支持占位符 `{{SYSTEM_INSTRUCTIONS}}`、`{{TOOL_PROTOCOL}}`、`{{TOOLS_LIST}}`、`{{CONVERSATION}}`）
+    pub custom_template: Option<String>,
+}
+
+/// 将 CanonicalRequest 编译为发送给网页版的提示词文本（默认 Standard 预设）
+pub fn compile_full_prompt(req: &CanonicalRequest, nonce: &str) -> String {
+    compile_full_prompt_with_options(req, nonce, &PromptOptions::default())
+}
+
+/// 按指定的提示词预设或自定义模板编译完整请求
+pub fn compile_full_prompt_with_options(
+    req: &CanonicalRequest,
+    nonce: &str,
+    opts: &PromptOptions,
+) -> String {
+    let allow_tools = !req.tools.is_empty() && !matches!(req.tool_choice, ToolChoice::None);
+    let allow_parallel = req.parallel_tool_calls.unwrap_or(true);
+
+    if let Some(tpl) = opts
+        .custom_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return render_custom_template(tpl, req, nonce, opts.profile, allow_tools, allow_parallel);
     }
 
-    if !req.tools.is_empty() && !matches!(req.tool_choice, ToolChoice::None) {
-        out.push_str(&compile_tool_protocol(
+    match opts.profile {
+        PromptProfile::Standard => compile_full_standard(req, nonce, allow_tools, allow_parallel),
+        PromptProfile::Scenario => compile_full_scenario(req, nonce, allow_tools, allow_parallel),
+        PromptProfile::Compact => compile_full_compact(req, nonce, allow_tools, allow_parallel),
+    }
+}
+
+fn render_custom_template(
+    tpl: &str,
+    req: &CanonicalRequest,
+    nonce: &str,
+    profile: PromptProfile,
+    allow_tools: bool,
+    allow_parallel: bool,
+) -> String {
+    let sys_text = collect_system_text(req);
+    let tools_list = if allow_tools {
+        compile_tools_list(&req.tools)
+    } else {
+        String::new()
+    };
+    let tool_protocol = if allow_tools {
+        compile_tool_protocol_for_profile(
             &req.tools,
             &req.tool_choice,
-            req.parallel_tool_calls.unwrap_or(true),
+            allow_parallel,
             nonce,
+            profile,
+        )
+    } else {
+        String::new()
+    };
+    let mut conv = String::new();
+    for msg in &req.messages {
+        conv.push_str(&render_message(msg, nonce, profile));
+        conv.push('\n');
+    }
+
+    let has_conv_placeholder = tpl.contains("{{CONVERSATION}}");
+    let mut out = tpl
+        .replace("{{SYSTEM_INSTRUCTIONS}}", &sys_text)
+        .replace("{{TOOL_PROTOCOL}}", &tool_protocol)
+        .replace("{{TOOLS_LIST}}", &tools_list)
+        .replace("{{CONVERSATION}}", &conv);
+
+    if !has_conv_placeholder && !conv.trim().is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&conv);
+    }
+    out
+}
+
+fn collect_system_text(req: &CanonicalRequest) -> String {
+    let mut sys = String::new();
+    for block in &req.system_blocks {
+        let t = block.text.trim();
+        if !t.is_empty() {
+            if !sys.is_empty() {
+                sys.push_str("\n\n");
+            }
+            sys.push_str(t);
+        }
+    }
+    sys
+}
+
+fn compile_full_standard(
+    req: &CanonicalRequest,
+    nonce: &str,
+    allow_tools: bool,
+    allow_parallel: bool,
+) -> String {
+    let mut out = String::new();
+    let sys = collect_system_text(req);
+    if !sys.is_empty() {
+        out.push_str("## System Instructions\n");
+        out.push_str(&sys);
+        out.push_str("\n\n");
+    }
+
+    if allow_tools {
+        out.push_str(&compile_tool_protocol_for_profile(
+            &req.tools,
+            &req.tool_choice,
+            allow_parallel,
+            nonce,
+            PromptProfile::Standard,
         ));
         out.push('\n');
     }
 
     out.push_str("## Conversation\n");
     for msg in &req.messages {
-        out.push_str(&render_message(msg, nonce));
+        out.push_str(&render_message(msg, nonce, PromptProfile::Standard));
+        out.push('\n');
+    }
+    out
+}
+
+fn compile_full_scenario(
+    req: &CanonicalRequest,
+    nonce: &str,
+    allow_tools: bool,
+    allow_parallel: bool,
+) -> String {
+    let mut out = String::new();
+
+    if allow_tools {
+        out.push_str("你好，我手头有一台本地工作机，因为环境限制只能通过一个固定的本地接口窗口来执行操作（例如查看文件、运行命令、操作桌面等）。\n");
+        out.push_str("我不太熟悉手写这些接口的 JSON 入参，想请你帮我一起完成下面的任务：每当需要查看信息或执行操作时，你只需要把要调用的接口按 ```json 代码块写出来，我复制到本地窗口跑完后，会立刻把真实返回结果贴给你，再由你决定下一步。\n\n");
+    }
+
+    let sys = collect_system_text(req);
+    if !sys.is_empty() {
+        out.push_str("## 任务背景与操作规范\n");
+        out.push_str(&sys);
+        out.push_str("\n\n");
+    }
+
+    if allow_tools {
+        out.push_str(&compile_tool_protocol_for_profile(
+            &req.tools,
+            &req.tool_choice,
+            allow_parallel,
+            nonce,
+            PromptProfile::Scenario,
+        ));
         out.push('\n');
     }
 
+    out.push_str("## 当前需求与对话记录\n");
+    for msg in &req.messages {
+        out.push_str(&render_message(msg, nonce, PromptProfile::Scenario));
+        out.push('\n');
+    }
+    out
+}
+
+fn compile_full_compact(
+    req: &CanonicalRequest,
+    nonce: &str,
+    allow_tools: bool,
+    allow_parallel: bool,
+) -> String {
+    let mut out = String::new();
+    let sys = collect_system_text(req);
+    if !sys.is_empty() {
+        out.push_str("### 要求\n");
+        out.push_str(&sys);
+        out.push_str("\n\n");
+    }
+
+    if allow_tools {
+        out.push_str(&compile_tool_protocol_for_profile(
+            &req.tools,
+            &req.tool_choice,
+            allow_parallel,
+            nonce,
+            PromptProfile::Compact,
+        ));
+        out.push('\n');
+    }
+
+    out.push_str("### 对话\n");
+    for msg in &req.messages {
+        out.push_str(&render_message(msg, nonce, PromptProfile::Compact));
+        out.push('\n');
+    }
     out
 }
 
@@ -43,14 +223,13 @@ pub fn compile_full_prompt(req: &CanonicalRequest, nonce: &str) -> String {
 pub fn compile_delta_messages(messages: &[CanonicalMessage], nonce: &str) -> String {
     let mut out = String::new();
     for msg in messages {
-        out.push_str(&render_message(msg, nonce));
+        out.push_str(&render_message(msg, nonce, PromptProfile::Standard));
         out.push('\n');
     }
     out
 }
 
-/// 渲染增量消息，并在启用工具时附带轻量协作提醒与可用工具名索引，
-/// 防止网页版长对话（尤其是首轮走附件后）在第 2 轮起遗忘工具调用格式与工具名。
+/// 渲染增量消息，并在启用工具时附带轻量协作提醒与可用工具名索引（默认 Standard 预设）
 pub fn compile_delta_messages_with_tools(
     messages: &[CanonicalMessage],
     tools: &[ToolDef],
@@ -58,17 +237,54 @@ pub fn compile_delta_messages_with_tools(
     allow_parallel: bool,
     nonce: &str,
 ) -> String {
-    let mut out = compile_delta_messages(messages, nonce);
+    compile_delta_messages_with_options(
+        messages,
+        tools,
+        allow_tools,
+        allow_parallel,
+        nonce,
+        &PromptOptions::default(),
+    )
+}
+
+/// 按指定的提示词预设渲染增量消息与轻量工具提醒
+pub fn compile_delta_messages_with_options(
+    messages: &[CanonicalMessage],
+    tools: &[ToolDef],
+    allow_tools: bool,
+    allow_parallel: bool,
+    nonce: &str,
+    opts: &PromptOptions,
+) -> String {
+    let mut out = String::new();
+    for msg in messages {
+        out.push_str(&render_message(msg, nonce, opts.profile));
+        out.push('\n');
+    }
     if allow_tools && !tools.is_empty() {
         let tool_names = compile_compact_tool_names(tools, 800);
         let parallel_note = if allow_parallel {
-            "如需连续调用多个工具，可输出多个代码块或 JSON 数组。"
+            "如需连续调用多个接口，可输出多个代码块或 JSON 数组。"
         } else {
-            "每轮最多调用 1 个工具。"
+            "每轮最多调用 1 个接口。"
         };
-        out.push_str(&format!(
-            "\n（本机工具执行器已就绪：需要操作本机或调用工具时，请直接输出代码块 ```json\\n{{\"name\":\"工具名\",\"arguments\":{{...}}}}\\n```，无参写 `\"arguments\":{{}}`，不要输出多余解释；我会在本机真实执行并立即把结果发回给你。{parallel_note}可用工具：{tool_names}）\n"
-        ));
+        match opts.profile {
+            PromptProfile::Standard => {
+                out.push_str(&format!(
+                    "\n（本机工具执行器已就绪：需要操作本机或调用工具时，请直接输出代码块 ```json\\n{{\"name\":\"工具名\",\"arguments\":{{...}}}}\\n```，无参写 `\"arguments\":{{}}`，不要输出多余解释；我会在本机真实执行并立即把结果发回给你。{parallel_note}可用工具：{tool_names}）\n"
+                ));
+            }
+            PromptProfile::Scenario => {
+                out.push_str(&format!(
+                    "\n（如果下一步需要我在本地窗口运行接口，请直接写出 ```json\\n{{\"name\":\"接口名\",\"arguments\":{{...}}}}\\n``` 代码块，无参写 `\"arguments\":{{}}`，我执行完马上把输出贴回给你。{parallel_note}可用接口：{tool_names}）\n"
+                ));
+            }
+            PromptProfile::Compact => {
+                out.push_str(&format!(
+                    "\n（调用格式：```json {{\"name\":\"...\",\"arguments\":{{}}}} ```；可用：{tool_names}）\n"
+                ));
+            }
+        }
     }
     out
 }
@@ -145,46 +361,95 @@ pub fn compile_compact_tool_names(tools: &[ToolDef], max_chars: usize) -> String
     out
 }
 
-/// 生成协作式工具调用说明（采用普通围栏代码块 JSON，不要求特定代码块名称）
+/// 生成协作式工具调用说明（兼容入口，默认 Standard 预设）
 pub fn compile_tool_protocol(
     tools: &[ToolDef],
     tool_choice: &ToolChoice,
     allow_parallel: bool,
+    nonce: &str,
+) -> String {
+    compile_tool_protocol_for_profile(
+        tools,
+        tool_choice,
+        allow_parallel,
+        nonce,
+        PromptProfile::Standard,
+    )
+}
+
+fn compile_tool_protocol_for_profile(
+    tools: &[ToolDef],
+    tool_choice: &ToolChoice,
+    allow_parallel: bool,
     _nonce: &str,
+    profile: PromptProfile,
 ) -> String {
     let mut s = String::new();
-    s.push_str("## 本地工具执行环境说明\n");
-    s.push_str("我本机运行着一个本地工具执行器，可以直接执行下方列出的全部本机工具和 MCP 工具。\n");
-    s.push_str("你不需要自己在云端尝试访问本地文件或命令行；凡是需要调用本机工具时，请直接输出一个代码块（例如 ```json 或 ```），我会在本机真实执行，并在下一轮立刻把真实执行结果发回给你。\n\n");
-    s.push_str("调用格式示例（代码块内放合法 JSON；无参工具写 `\"arguments\": {}`）：\n");
-    s.push_str("```json\n{\"name\": \"TOOL_NAME\", \"arguments\": {\"key\": \"value\"}}\n```\n");
-    s.push_str("无参工具示例：\n");
-    s.push_str("```json\n{\"name\": \"TOOL_NAME\", \"arguments\": {}}\n```\n\n");
-    s.push_str("协作规则：\n");
-    s.push_str("- 需要调用工具时，直接输出代码块并等待我回传结果，代码块外尽量不要写多余说明，也不要编造工具输出。\n");
-    s.push_str("- 请勿回复“云端无法访问本机”或使用网页端自带云端沙盒；你输出的调用代码块会由我的本地客户端真实执行。\n");
-    s.push_str("- 标注 [strict: no extra keys] 的工具请严格按参数列表传参，不要添加额外字段。\n");
-    if allow_parallel {
-        s.push_str("- 可在同一次回复中输出多个代码块或 JSON 数组来批量调用独立工具。\n");
-    } else {
-        s.push_str("- 每次回复最多调用 1 个工具。\n");
+    match profile {
+        PromptProfile::Standard => {
+            s.push_str("## 本地工具执行环境说明\n");
+            s.push_str("我本机运行着一个本地工具执行器，可以直接执行下方列出的全部本机工具和 MCP 工具。\n");
+            s.push_str("你不需要自己在云端尝试访问本地文件或命令行；凡是需要调用本机工具时，请直接输出一个代码块（例如 ```json 或 ```），我会在本机真实执行，并在下一轮立刻把真实执行结果发回给你。\n\n");
+            s.push_str("调用格式示例（代码块内放合法 JSON；无参工具写 `\"arguments\": {}`）：\n");
+            s.push_str("```json\n{\"name\": \"TOOL_NAME\", \"arguments\": {\"key\": \"value\"}}\n```\n");
+            s.push_str("无参工具示例：\n");
+            s.push_str("```json\n{\"name\": \"TOOL_NAME\", \"arguments\": {}}\n```\n\n");
+            s.push_str("协作规则：\n");
+            s.push_str("- 需要调用工具时，直接输出代码块并等待我回传结果，代码块外尽量不要写多余说明，也不要编造工具输出。\n");
+            s.push_str("- 请勿回复“云端无法访问本机”或使用网页端自带云端沙盒；你输出的调用代码块会由我的本地客户端真实执行。\n");
+            s.push_str("- 标注 [strict: no extra keys] 的工具请严格按参数列表传参，不要添加额外字段。\n");
+            if allow_parallel {
+                s.push_str("- 可在同一次回复中输出多个代码块或 JSON 数组来批量调用独立工具。\n");
+            } else {
+                s.push_str("- 每次回复最多调用 1 个工具。\n");
+            }
+        }
+        PromptProfile::Scenario => {
+            s.push_str("## 本地窗口接口说明\n");
+            s.push_str("这个本地操作窗口只认标准 JSON 格式的调用指令。为了方便我直接复制运行，请你把要执行的指令放在 ```json 代码块里（无参数时写 `\"arguments\": {}`）：\n");
+            s.push_str("```json\n{\"name\": \"接口名\", \"arguments\": {\"key\": \"value\"}}\n```\n");
+            s.push_str("无参接口示例：\n");
+            s.push_str("```json\n{\"name\": \"接口名\", \"arguments\": {}}\n```\n\n");
+            s.push_str("配合方式：\n");
+            s.push_str("- 当你需要我帮你查本地信息或执行操作时，直接给出对应的 ```json 代码块就行（代码块外尽量精简，便于我直接复制），不要自己猜测运行结果。\n");
+            s.push_str("- 标注 [strict: no extra keys] 的接口对字段校验很严，请严格按括号里的参数名填写，不要多加字段。\n");
+            if allow_parallel {
+                s.push_str("- 如果一次需要查多个独立项，可以连续给多个代码块，或写成一个 JSON 数组。\n");
+            } else {
+                s.push_str("- 每次回复先给 1 条指令即可，我执行完把输出发你再继续。\n");
+            }
+        }
+        PromptProfile::Compact => {
+            s.push_str("### 工具接口（JSON 代码块调用）\n");
+            s.push_str("需要本地执行时直接输出：```json\n{\"name\":\"TOOL_NAME\",\"arguments\":{}}\n```\n");
+            s.push_str("- 仅输出调用块并等结果，勿编造输出；`[strict: no extra keys]` 禁多传字段。\n");
+            if !allow_parallel {
+                s.push_str("- 每轮最多 1 个调用。\n");
+            }
+        }
     }
 
     match tool_choice {
-        ToolChoice::Required => s.push_str("- 本轮必须至少调用 1 个工具。\n"),
+        ToolChoice::Required => s.push_str("- 本轮请先给出至少 1 个接口调用。\n"),
         ToolChoice::Named { name } => {
-            s.push_str(&format!("- 本轮必须调用工具 `{name}`。\n"));
+            s.push_str(&format!("- 本轮请调用接口 `{name}`。\n"));
         }
         ToolChoice::AllowedSet { names } => {
             s.push_str(&format!(
-                "- 本轮仅允许调用以下工具：{}。\n",
+                "- 本轮仅限使用以下接口：{}。\n",
                 names.join(", ")
             ));
         }
         ToolChoice::Auto | ToolChoice::None => {}
     }
 
-    s.push_str("\n可用工具列表：\n");
+    s.push_str("\n可用接口列表：\n");
+    s.push_str(&compile_tools_list(tools));
+    s
+}
+
+fn compile_tools_list(tools: &[ToolDef]) -> String {
+    let mut s = String::new();
     for t in tools {
         let strict_note = if t
             .input_schema
@@ -219,10 +484,7 @@ fn compact_schema_signature(schema: &Value) -> String {
 
     let mut parts = Vec::with_capacity(props.len());
     for (k, v) in props {
-        let ty = v
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("any");
+        let ty = v.get("type").and_then(Value::as_str).unwrap_or("any");
         let opt = if required.contains(&k.as_str()) {
             ""
         } else {
@@ -247,7 +509,7 @@ fn truncate_single_line(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn render_message(msg: &CanonicalMessage, _nonce: &str) -> String {
+fn render_message(msg: &CanonicalMessage, _nonce: &str, profile: PromptProfile) -> String {
     if msg.role == Role::Tool {
         let mut out = String::new();
         for part in &msg.parts {
@@ -260,9 +522,18 @@ fn render_message(msg: &CanonicalMessage, _nonce: &str) -> String {
                 } => {
                     let status = if *is_error { "失败" } else { "成功" };
                     let tool_name = name.as_deref().unwrap_or("tool");
-                    out.push_str(&format!(
-                        "我已在本地执行了工具 `{tool_name}`（{status}），真实返回结果如下：\n"
-                    ));
+                    match profile {
+                        PromptProfile::Scenario => {
+                            out.push_str(&format!(
+                                "我刚在本地窗口运行了 `{tool_name}`（{status}），窗口返回结果如下：\n"
+                            ));
+                        }
+                        PromptProfile::Standard | PromptProfile::Compact => {
+                            out.push_str(&format!(
+                                "我已在本地执行了工具 `{tool_name}`（{status}），真实返回结果如下：\n"
+                            ));
+                        }
+                    }
                     for blk in content_blocks {
                         match blk {
                             ToolResultBlock::Text { text } => {
@@ -278,7 +549,7 @@ fn render_message(msg: &CanonicalMessage, _nonce: &str) -> String {
                             }
                         }
                     }
-                    out.push_str("请基于以上真实结果继续。\n");
+                    out.push_str("请基于以上结果继续。\n");
                 }
                 ContentPart::Text { text, .. } => {
                     out.push_str(text);
@@ -290,11 +561,14 @@ fn render_message(msg: &CanonicalMessage, _nonce: &str) -> String {
         return out;
     }
 
-    let role_tag = match msg.role {
-        Role::Developer => "[DEVELOPER]",
-        Role::User => "[USER]",
-        Role::Assistant => "[ASSISTANT]",
-        Role::Tool => "[TOOL]",
+    let role_tag = match (profile, msg.role) {
+        (PromptProfile::Scenario, Role::Developer) => "补充要求：",
+        (PromptProfile::Scenario, Role::User) => "我的问题：",
+        (PromptProfile::Scenario, Role::Assistant) => "你之前的回复：",
+        (_, Role::Developer) => "[DEVELOPER]",
+        (_, Role::User) => "[USER]",
+        (_, Role::Assistant) => "[ASSISTANT]",
+        (_, Role::Tool) => "[TOOL]",
     };
     let mut out = format!("{role_tag}\n");
     for part in &msg.parts {
@@ -330,7 +604,7 @@ fn render_message(msg: &CanonicalMessage, _nonce: &str) -> String {
                 let status = if *is_error { "失败" } else { "成功" };
                 let tool_name = name.as_deref().unwrap_or("tool");
                 out.push_str(&format!(
-                    "本地工具 `{tool_name}` 执行结果（{status}）：\n"
+                    "本地接口 `{tool_name}` 返回结果（{status}）：\n"
                 ));
                 for blk in content_blocks {
                     match blk {
@@ -374,6 +648,7 @@ fn render_message(msg: &CanonicalMessage, _nonce: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gateway_core::{IngressProtocol, ProtocolExtensions, ReasoningConfig, RequestIdentity, ResponseFormat, SamplingParams, SystemBlock};
     use serde_json::json;
 
     fn sample_tools() -> Vec<ToolDef> {
@@ -404,6 +679,37 @@ mod tests {
         ]
     }
 
+    fn sample_req() -> CanonicalRequest {
+        CanonicalRequest {
+            request_id: "req_1".into(),
+            idempotency_key: None,
+            identity: RequestIdentity::default(),
+            protocol: IngressProtocol::OpenAiChat,
+            model: "web/yuanbao".into(),
+            stream: false,
+            system_blocks: vec![SystemBlock {
+                text: "Be concise and accurate.".into(),
+                cache_control: None,
+            }],
+            messages: vec![CanonicalMessage {
+                role: Role::User,
+                parts: vec![ContentPart::Text {
+                    text: "测试一下本地工具".into(),
+                    citations: Vec::new(),
+                }],
+                item_meta: None,
+            }],
+            tools: sample_tools(),
+            tool_choice: ToolChoice::Auto,
+            parallel_tool_calls: Some(true),
+            response_format: ResponseFormat::default(),
+            sampling: SamplingParams::default(),
+            reasoning: ReasoningConfig::default(),
+            extensions: ProtocolExtensions::default(),
+            raw_body_passthrough: None,
+        }
+    }
+
     #[test]
     fn preserves_strict_no_extra_keys_hint() {
         let tools = sample_tools();
@@ -418,6 +724,61 @@ mod tests {
         assert!(prompt.contains("offset?: integer"));
         assert!(prompt.contains("\"name\": \"TOOL_NAME\""));
         assert!(prompt.contains("\"arguments\": {}"));
+    }
+
+    #[test]
+    fn scenario_profile_avoids_system_instructions_header() {
+        let req = sample_req();
+        let opts = PromptOptions {
+            profile: PromptProfile::Scenario,
+            custom_template: None,
+        };
+        let prompt = compile_full_prompt_with_options(&req, "abc", &opts);
+        assert!(!prompt.contains("## System Instructions"));
+        assert!(!prompt.contains("本地工具执行器"));
+        assert!(prompt.contains("本地接口窗口"));
+        assert!(prompt.contains("我的问题："));
+        assert!(prompt.contains("agent-desktop_desktop_status"));
+    }
+
+    #[test]
+    fn compact_profile_is_shorter_than_standard() {
+        let req = sample_req();
+        let std_p = compile_full_prompt_with_options(
+            &req,
+            "abc",
+            &PromptOptions {
+                profile: PromptProfile::Standard,
+                custom_template: None,
+            },
+        );
+        let cmp_p = compile_full_prompt_with_options(
+            &req,
+            "abc",
+            &PromptOptions {
+                profile: PromptProfile::Compact,
+                custom_template: None,
+            },
+        );
+        assert!(cmp_p.chars().count() < std_p.chars().count());
+        assert!(cmp_p.contains("agent-desktop_desktop_status"));
+    }
+
+    #[test]
+    fn custom_template_replaces_placeholders() {
+        let req = sample_req();
+        let opts = PromptOptions {
+            profile: PromptProfile::Scenario,
+            custom_template: Some(
+                "# 自定义场景\n{{SYSTEM_INSTRUCTIONS}}\n---\n{{TOOLS_LIST}}\n---\n{{CONVERSATION}}"
+                    .into(),
+            ),
+        };
+        let prompt = compile_full_prompt_with_options(&req, "abc", &opts);
+        assert!(prompt.starts_with("# 自定义场景"));
+        assert!(prompt.contains("Be concise and accurate."));
+        assert!(prompt.contains("`read_file`"));
+        assert!(prompt.contains("测试一下本地工具"));
     }
 
     #[test]
@@ -450,13 +811,31 @@ mod tests {
         assert!(delta.contains("继续检查桌面窗口"));
         assert!(delta.contains("本机工具执行器已就绪"));
         assert!(delta.contains("read_file, agent-desktop_desktop_status"));
+
+        let delta_scenario = compile_delta_messages_with_options(
+            &msgs,
+            &tools,
+            true,
+            true,
+            "abc",
+            &PromptOptions {
+                profile: PromptProfile::Scenario,
+                custom_template: None,
+            },
+        );
+        assert!(delta_scenario.contains("我刚在本地窗口运行了 `agent-desktop_desktop_status`（成功）"));
+        assert!(!delta_scenario.contains("本机工具执行器"));
     }
 
     #[test]
     fn compact_tool_signatures_respects_budget() {
         let tools = sample_tools();
         let sigs = compile_compact_tool_signatures(&tools, 200);
-        assert!(sigs.contains("`read_file`(") && sigs.contains("path: string") && sigs.contains("offset?: integer"));
+        assert!(
+            sigs.contains("`read_file`(")
+                && sigs.contains("path: string")
+                && sigs.contains("offset?: integer")
+        );
         assert!(sigs.contains("`agent-desktop_desktop_status`()"));
     }
 }
