@@ -155,7 +155,7 @@
   function hasUsableFileInput() {
     const inputs = document.querySelectorAll('input[type="file"]');
     for (const inp of inputs) {
-      if ((inp.getAttribute('accept') || '').trim().length > 0) {
+      if ((inp.getAttribute('accept') || '').trim().length > 0 && (!inp.files || inp.files.length === 0)) {
         return true;
       }
     }

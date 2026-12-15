@@ -296,6 +296,18 @@ fn find_profile_lock_files(profile_dir: &Path) -> Vec<String> {
     found
 }
 
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{stripped}"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
 async fn ensure_debug_browser(
     debug_base_url: &str,
     browser_override: Option<&Path>,
@@ -316,8 +328,9 @@ async fn ensure_debug_browser(
     };
 
     std::fs::create_dir_all(user_data_dir)?;
-    let abs_profile =
-        std::fs::canonicalize(user_data_dir).unwrap_or_else(|_| user_data_dir.to_path_buf());
+    let abs_profile = strip_windows_verbatim_prefix(
+        std::fs::canonicalize(user_data_dir).unwrap_or_else(|_| user_data_dir.to_path_buf()),
+    );
     let port = parse_cdp_port(debug_base_url);
 
     let mut cmd = Command::new(&browser);

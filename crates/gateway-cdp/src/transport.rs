@@ -549,6 +549,142 @@ impl ModelTransport for CdpWebTransport {
         let mut attach_ready_ms: Option<u64> = None;
         let (text_to_type, temp_attachment_path): (String, Option<PathBuf>) = match delivery {
             DeliveryPlan::Inline(text) => (text, None),
+            DeliveryPlan::Chunked(mut chunks) => {
+                let last_chunk = chunks.pop().unwrap_or_default();
+                let total_chunks = chunks.len() + 1;
+                if !chunks.is_empty() {
+                    info!(
+                        provider = %plugin.manifest.id,
+                        turn_id = %turn_id,
+                        total_chunks,
+                        "Prompt exceeded max_turn_inline_chars; sending sequentially in chunks"
+                    );
+                }
+                for (idx, chunk_text) in chunks.into_iter().enumerate() {
+                    let chunk_turn_id = format!("{turn_id}_c{idx}");
+                    let mut chunk_rx = session.subscribe();
+                    let _ = session.bring_to_front().await;
+
+                    let prep_chunk_js = format!(
+                        "window.__WB_ACTIVE_TURN_ID__ = {}; (window.__wbFocusInput ? window.__wbFocusInput() : true);",
+                        serde_json::to_string(&chunk_turn_id).unwrap()
+                    );
+                    let focused = match session.eval_in_context(None, &prep_chunk_js).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if matches!(e, TransportError::StreamInterrupted(_)) {
+                                *tab_lock.lock().await = None;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if focused == Value::Bool(false) {
+                        return Err(TransportError::Fatal(
+                            "provider input.js failed to focus chat input during chunked delivery".into(),
+                        ));
+                    }
+
+                    if let Err(e) = session.insert_text_and_enter(&chunk_text).await {
+                        if matches!(e, TransportError::StreamInterrupted(_)) {
+                            *tab_lock.lock().await = None;
+                        }
+                        return Err(e);
+                    }
+                    self.ensure_submitted_fallback(&plugin, &session).await;
+
+                    // 等待当前分段确认收到后再发下一段（不向客户端输出中间确认）
+                    let chunk_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                    let mut expected_chunk_seq: u64 = 1;
+                    loop {
+                        let ev = tokio::select! {
+                            _ = cancel.cancelled() => {
+                                let _ = session.eval_in_context(None, "window.__wbClickStop && window.__wbClickStop()").await;
+                                return Err(TransportError::Cancelled);
+                            }
+                            _ = tokio::time::sleep_until(chunk_deadline) => {
+                                let _ = session.eval_in_context(None, "window.__wbClickStop && window.__wbClickStop()").await;
+                                *tab_lock.lock().await = None;
+                                return Err(TransportError::StreamInterrupted(format!(
+                                    "timeout waiting for chunk {}/{total_chunks} ack",
+                                    idx + 1
+                                )));
+                            }
+                            recv = chunk_rx.recv() => match recv {
+                                Ok(e) => e,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    return Err(TransportError::StreamInterrupted(format!(
+                                        "CDP event buffer lagged by {n} during chunked delivery"
+                                    )));
+                                }
+                                Err(_) => {
+                                    *tab_lock.lock().await = None;
+                                    return Err(TransportError::StreamInterrupted(
+                                        "CDP event channel closed during chunked delivery".into(),
+                                    ));
+                                }
+                            }
+                        };
+
+                        if ev.method == "Page.frameNavigated" {
+                            if ev.params.pointer("/frame/id").and_then(Value::as_str) == Some(root_frame_id.as_str()) {
+                                *tab_lock.lock().await = None;
+                                return Err(TransportError::StreamInterrupted(
+                                    "main frame navigated during chunked delivery".into(),
+                                ));
+                            }
+                            continue;
+                        }
+                        if ev.method != "Runtime.bindingCalled"
+                            || ev.params.get("name").and_then(Value::as_str) != Some(BINDING_NAME)
+                            || ev.params.get("executionContextId").and_then(Value::as_i64) != Some(isolated_ctx_id)
+                        {
+                            continue;
+                        }
+                        let Some(payload_str) = ev.params.get("payload").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Ok(env) = serde_json::from_str::<BridgeEnvelope>(payload_str) else {
+                            continue;
+                        };
+                        if env.secret != tab_secret || env.turn_id != chunk_turn_id {
+                            continue;
+                        }
+                        if env.seq != expected_chunk_seq {
+                            return Err(TransportError::StreamGapDetected {
+                                expected: expected_chunk_seq,
+                                got: env.seq,
+                            });
+                        }
+                        expected_chunk_seq += 1;
+                        match env.kind.as_str() {
+                            "done" => {
+                                debug!(
+                                    provider = %plugin.manifest.id,
+                                    turn_id = %turn_id,
+                                    chunk = idx + 1,
+                                    total_chunks,
+                                    "Chunk acknowledged by web provider"
+                                );
+                                break;
+                            }
+                            "rate_limited" => {
+                                return Err(TransportError::RateLimited {
+                                    retry_after_secs: Some(30),
+                                    message: env.error,
+                                });
+                            }
+                            "human_check" => {
+                                return Err(TransportError::HumanCheckRequired(env.error));
+                            }
+                            "error" => {
+                                return Err(TransportError::StreamInterrupted(env.error));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                (last_chunk, None)
+            }
             DeliveryPlan::Attachment {
                 attachment_filename,
                 attachment_content,
@@ -578,10 +714,14 @@ impl ModelTransport for CdpWebTransport {
                 std::fs::write(&file_path, final_content.as_bytes()).map_err(|e| {
                     TransportError::Fatal(format!("failed to write context attachment: {e}"))
                 })?;
-                let abs_path = std::fs::canonicalize(&file_path)
+                let raw_abs = std::fs::canonicalize(&file_path)
                     .unwrap_or_else(|_| file_path.clone())
                     .to_string_lossy()
                     .to_string();
+                let abs_path = raw_abs
+                    .strip_prefix(r"\\?\")
+                    .map(str::to_string)
+                    .unwrap_or(raw_abs);
 
                 let selector = plugin.manifest.capabilities.file_input_selector_or_default();
                 info!(

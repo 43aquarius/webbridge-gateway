@@ -11,6 +11,18 @@ pub enum ProviderTier {
     Unsupported,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    /// 超长时优先分段直发（不依赖网页文件上传）
+    #[default]
+    Chunked,
+    /// 超长时打包为 .md 附件上传
+    Attachment,
+    /// 超长时直接报错
+    Error,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderCapabilities {
     #[serde(default)]
@@ -21,6 +33,10 @@ pub struct ProviderCapabilities {
     pub max_inline_chars: usize,
     #[serde(default = "default_max_turn_inline")]
     pub max_turn_inline_chars: usize,
+    #[serde(default)]
+    pub delivery_mode: DeliveryMode,
+    #[serde(default = "default_max_chunks")]
+    pub max_chunks_per_turn: usize,
     #[serde(default)]
     pub supports_thinking_stream: bool,
     #[serde(default = "default_input_mode")]
@@ -59,7 +75,10 @@ fn default_max_inline() -> usize {
     2500
 }
 fn default_max_turn_inline() -> usize {
-    4500
+    16000
+}
+fn default_max_chunks() -> usize {
+    12
 }
 fn default_input_mode() -> String {
     "cdp_insert_text".into()

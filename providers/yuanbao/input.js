@@ -123,14 +123,27 @@
   function hasUsableFileInput() {
     const inputs = document.querySelectorAll('input[type="file"]');
     for (const inp of inputs) {
-      if ((inp.getAttribute('accept') || '').trim().length > 0) {
+      if ((inp.getAttribute('accept') || '').trim().length > 0 && (!inp.files || inp.files.length === 0)) {
         return true;
       }
     }
     return false;
   }
 
+  function clearStaleFileInputs() {
+    const inputs = document.querySelectorAll('input[type="file"]');
+    for (const inp of inputs) {
+      if ((inp.getAttribute('accept') || '').trim().length > 0 && inp.files && inp.files.length > 0) {
+        try {
+          inp.value = '';
+          inp.remove();
+        } catch (_) {}
+      }
+    }
+  }
+
   window.__wbPrepareAttachmentInput = async function () {
+    clearStaleFileInputs();
     if (hasUsableFileInput()) {
       return true;
     }

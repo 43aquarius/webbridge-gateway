@@ -530,10 +530,32 @@ impl CdpSession {
         Ok(())
     }
 
-    /// 优先使用 CDP Input.insertText + 真实 Enter 键发送文本
+    /// 优先使用 CDP Input.insertText + 真实 Enter 键发送文本（超长文本自动分片注入，避免单帧卡顿）
     pub async fn insert_text_and_enter(&self, text: &str) -> Result<(), TransportError> {
-        self.call("Input.insertText", json!({ "text": text }))
-            .await?;
+        const INSERT_CHUNK_CHARS: usize = 4000;
+        if text.chars().count() <= INSERT_CHUNK_CHARS {
+            self.call("Input.insertText", json!({ "text": text }))
+                .await?;
+        } else {
+            let mut start = 0usize;
+            let mut count = 0usize;
+            for (idx, _) in text.char_indices() {
+                if count == INSERT_CHUNK_CHARS {
+                    let piece = &text[start..idx];
+                    self.call("Input.insertText", json!({ "text": piece }))
+                        .await?;
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                    start = idx;
+                    count = 0;
+                }
+                count += 1;
+            }
+            if start < text.len() {
+                self.call("Input.insertText", json!({ "text": &text[start..] }))
+                    .await?;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         self.call(
             "Input.dispatchKeyEvent",
             json!({
