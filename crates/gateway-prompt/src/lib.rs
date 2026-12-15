@@ -60,8 +60,10 @@ pub fn compile_tool_protocol(
     s.push_str("## Tool Calling Protocol\n");
     s.push_str("When you need to invoke a tool, emit one or more blocks using this EXACT tag format:\n");
     s.push_str(&format!("{open_tag}\n{{\"arg\": \"value\"}}\n{close_tag}\n"));
+    s.push_str(&format!("For zero-argument tools, emit `{{}}` inside the tag: {open_tag}{{}}{close_tag}\n"));
     s.push_str("Rules:\n");
-    s.push_str("- Output ONLY valid JSON inside the tag (unless a tool is marked [raw_text]).\n");
+    s.push_str("- Do NOT use the web UI's built-in persona, cloud Linux sandbox, code interpreter, or web search; all local tools are executed by the external host on your behalf.\n");
+    s.push_str("- Output ONLY valid JSON inside the tag (use `{}` for zero-argument tools, unless marked [raw_text]).\n");
     s.push_str("- Do NOT add extra keys when a tool is marked [strict: no extra keys].\n");
     if allow_parallel {
         s.push_str("- Batch independent read/search tool calls into multiple consecutive blocks in a single reply.\n");

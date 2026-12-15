@@ -152,16 +152,39 @@
     };
   }
 
+  function hasUsableFileInput() {
+    const inputs = document.querySelectorAll('input[type="file"]');
+    for (const inp of inputs) {
+      if ((inp.getAttribute('accept') || '').trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // MAIN-world silent file input mounting helper:
-  // Yuanbao mounts <input type="file"> lazily after clicking "添加" -> "本地文件".
+  // Yuanbao mounts <input type="file" accept="..."> lazily after clicking "添加" -> "本地文件".
   async function ensureFileInputMounted() {
-    if (document.querySelector('input[type="file"]')) {
+    if (hasUsableFileInput()) {
       return true;
     }
 
     const isVisible = (el) => !!(el && el.offsetWidth > 0 && el.offsetHeight > 0);
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const getNodeLabel = (el) =>
+      (
+        el.getAttribute('aria-label') ||
+        el.getAttribute('title') ||
+        el.textContent ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
 
+    // 3-tier matching so outer container DIVs are never clicked by mistake:
+    // 1) exact match (===) on interactive elements
+    // 2) includes match on interactive elements
+    // 3) exact match (===) on leaf div/span only
     const findClickableByLabels = (labels, extraSelectors) => {
       if (Array.isArray(extraSelectors)) {
         for (const sel of extraSelectors) {
@@ -169,22 +192,31 @@
           if (isVisible(found)) return found;
         }
       }
-      const nodes = document.querySelectorAll('button, div[role="button"], span[role="button"], li, a, div');
-      for (const el of nodes) {
+      const interactiveSel = 'button, [role="menuitem"], [role="button"], span[role="button"], li, a';
+      const interactiveNodes = document.querySelectorAll(interactiveSel);
+      for (const el of interactiveNodes) {
         if (!isVisible(el)) continue;
-        const text = (
-          el.getAttribute('aria-label') ||
-          el.getAttribute('title') ||
-          el.textContent ||
-          ''
-        )
-          .trim()
-          .toLowerCase();
+        const text = getNodeLabel(el);
         if (!text || text.length > 24) continue;
         for (const label of labels) {
-          if (text === label || text.includes(label)) {
-            return el;
-          }
+          if (text === label) return el;
+        }
+      }
+      for (const el of interactiveNodes) {
+        if (!isVisible(el)) continue;
+        const text = getNodeLabel(el);
+        if (!text || text.length > 24) continue;
+        for (const label of labels) {
+          if (text.includes(label)) return el;
+        }
+      }
+      const leafNodes = document.querySelectorAll('div, span');
+      for (const el of leafNodes) {
+        if (!isVisible(el) || el.children.length > 0) continue;
+        const text = getNodeLabel(el);
+        if (!text || text.length > 24) continue;
+        for (const label of labels) {
+          if (text === label) return el;
         }
       }
       return null;
@@ -218,7 +250,7 @@
         await sleep(60);
       }
 
-      if (!document.querySelector('input[type="file"]')) {
+      if (!hasUsableFileInput()) {
         const localFileItem = findClickableByLabels(['本地文件', '从本地上传', '上传文件']);
         if (localFileItem) {
           localFileItem.click();
@@ -226,12 +258,12 @@
       }
 
       for (let i = 0; i < 16; i++) {
-        if (document.querySelector('input[type="file"]')) {
+        if (hasUsableFileInput()) {
           return true;
         }
         await sleep(50);
       }
-      return Boolean(document.querySelector('input[type="file"]'));
+      return hasUsableFileInput();
     } finally {
       if (origInputClick) {
         HTMLInputElement.prototype.click = origInputClick;

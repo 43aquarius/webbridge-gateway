@@ -1,4 +1,6 @@
-use crate::attachment::{extract_latest_turn_instruction, plan_prompt_delivery, DeliveryPlan};
+use crate::attachment::{
+    extract_latest_turn_instruction, plan_prompt_delivery_with_protocol, DeliveryPlan,
+};
 use crate::client::CdpSession;
 use crate::provider::{ProviderPlugin, ProviderTier};
 use async_trait::async_trait;
@@ -521,11 +523,12 @@ impl ModelTransport for CdpWebTransport {
 
         let turn_id = req.request_id.clone();
         let latest_instruction = extract_latest_turn_instruction(&req.messages);
-        let delivery = plan_prompt_delivery(
+        let delivery = plan_prompt_delivery_with_protocol(
             &prompt_text,
             &latest_instruction,
             &plugin.manifest.capabilities,
             &turn_id,
+            if allow_tools { Some(nonce.as_str()) } else { None },
         );
 
         let mut attach_ready_ms: Option<u64> = None;

@@ -120,18 +120,28 @@
     return Boolean(el && isVisible(el));
   };
 
+  function hasUsableFileInput() {
+    const inputs = document.querySelectorAll('input[type="file"]');
+    for (const inp of inputs) {
+      if ((inp.getAttribute('accept') || '').trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   window.__wbPrepareAttachmentInput = async function () {
-    if (document.querySelector('input[type="file"]')) {
+    if (hasUsableFileInput()) {
       return true;
     }
     if (typeof window.__wbEnsureFileInputMounted === 'function') {
       try {
         return Boolean(await window.__wbEnsureFileInputMounted());
       } catch (_) {
-        return Boolean(document.querySelector('input[type="file"]'));
+        return hasUsableFileInput();
       }
     }
-    return Boolean(document.querySelector('input[type="file"]'));
+    return hasUsableFileInput();
   };
 
   window.__wbClickStop = function () {

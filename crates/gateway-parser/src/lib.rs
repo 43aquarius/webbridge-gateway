@@ -380,7 +380,11 @@ impl StreamingToolParser {
             return Ok(trimmed.to_string());
         }
 
-        let cleaned = strip_accidental_code_fence(trimmed);
+        let cleaned = if trimmed.is_empty() {
+            "{}".to_string()
+        } else {
+            strip_accidental_code_fence(trimmed)
+        };
         let parsed: Value = serde_json::from_str(&cleaned)
             .or_else(|_| {
                 let repaired = minimal_syntax_repair(&cleaned);
@@ -831,6 +835,37 @@ mod tests {
             })
             .collect();
         assert!(prose.contains("hallucinated_tool"));
+    }
+
+    #[test]
+    fn empty_wb_call_body_defaults_to_empty_json_object() {
+        let nonce = "9f2a4c8e1b0d7a3f5c6e2d1a8b9c4e7f";
+        let tools = vec![ToolDef {
+            name: "agent-desktop_desktop_status".into(),
+            description: "Get desktop status".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            raw_text_mode: false,
+        }];
+        let mut parser = StreamingToolParser::new(nonce, &tools, true, true).unwrap();
+        let input = format!(
+            "<wb_call_{nonce} name=\"agent-desktop_desktop_status\"></wb_call_{nonce}>\n\
+             <wb_call_{nonce} name=\"agent-desktop_desktop_status\">   \n  </wb_call_{nonce}>"
+        );
+        let mut events = parser.push(&input).unwrap();
+        events.extend(parser.finish().unwrap());
+        assert_eq!(parser.tool_call_count(), 2);
+        let args: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(args, vec!["{}", "{}"]);
     }
 
     #[test]
