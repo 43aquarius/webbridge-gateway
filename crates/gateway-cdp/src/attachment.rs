@@ -368,6 +368,7 @@ mod tests {
             new_chat_ready_timeout_ms: 3000,
             prompt_profile: None,
             prompt_template_path: None,
+            init_handshake: None,
         }
     }
 

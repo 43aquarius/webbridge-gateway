@@ -11,7 +11,9 @@ use gateway_core::{
 use gateway_parser::StreamingToolParser;
 use gateway_prompt::{
     compile_compact_tool_signatures, compile_delta_messages_with_options,
-    compile_full_prompt_with_options, PromptOptions, PromptProfile,
+    compile_full_prompt_with_options, compile_handshake_ack_with_messages,
+    compile_handshake_nudge, compile_session_setup_with_handshake,
+    response_has_handshake_block, PromptOptions, PromptProfile,
 };
 use gateway_session::redact_secrets;
 use serde::Deserialize;
@@ -37,6 +39,10 @@ pub struct CdpTransportOptions {
     pub max_tabs_per_provider: usize,
     pub prompt_profile_override: Option<PromptProfile>,
     pub prompt_template_override: Option<String>,
+    /// 新工具会话首轮是否自动执行 1 轮静默握手预热（None = 跟随 Provider manifest，默认 true）
+    pub init_handshake_override: Option<bool>,
+    /// 握手预热未输出合规 JSON 块时的最大自动纠偏次数（默认 1）
+    pub handshake_max_retries: usize,
 }
 
 impl Default for CdpTransportOptions {
@@ -48,6 +54,8 @@ impl Default for CdpTransportOptions {
             max_tabs_per_provider: 4,
             prompt_profile_override: None,
             prompt_template_override: None,
+            init_handshake_override: None,
+            handshake_max_retries: 1,
         }
     }
 }
@@ -74,6 +82,7 @@ struct ActiveTabState {
     nonce: String,
     seeded_msg_count: usize,
     active_session_key: Option<String>,
+    handshake_done: bool,
 }
 
 /// CDP Web Transport：
@@ -214,6 +223,7 @@ impl CdpWebTransport {
             nonce,
             seeded_msg_count: 0,
             active_session_key: None,
+            handshake_done: false,
         })
     }
 
@@ -444,6 +454,142 @@ fn build_isolated_relay_js(channel_event: &str, tab_secret: &str) -> String {
     )
 }
 
+    /// 在网页端静默发送一轮文本并等待完整生成结束（不向客户端输出中间内容），返回模型回复全文。
+    /// 供分段发送确认与新会话初始化握手预热复用。
+    #[allow(clippy::too_many_arguments)]
+    async fn send_silent_turn_and_collect(
+        &self,
+        plugin: &ProviderPlugin,
+        session: &Arc<CdpSession>,
+        root_frame_id: &str,
+        isolated_ctx_id: i64,
+        tab_secret: &str,
+        tab_lock: &Arc<Mutex<Option<ActiveTabState>>>,
+        turn_id: &str,
+        text: &str,
+        cancel: &CancellationToken,
+        stage_label: &str,
+    ) -> Result<String, TransportError> {
+        let mut rx = session.subscribe();
+        let _ = session.bring_to_front().await;
+
+        let prep_js = format!(
+            "window.__WB_ACTIVE_TURN_ID__ = {}; (window.__wbFocusInput ? window.__wbFocusInput() : true);",
+            serde_json::to_string(turn_id).unwrap()
+        );
+        let focused = match session.eval_in_context(None, &prep_js).await {
+            Ok(v) => v,
+            Err(e) => {
+                if matches!(e, TransportError::StreamInterrupted(_)) {
+                    *tab_lock.lock().await = None;
+                }
+                return Err(e);
+            }
+        };
+        if focused == Value::Bool(false) {
+            return Err(TransportError::Fatal(format!(
+                "provider input.js failed to focus chat input during {stage_label}"
+            )));
+        }
+
+        if let Err(e) = session.insert_text_and_enter(text).await {
+            if matches!(e, TransportError::StreamInterrupted(_)) {
+                *tab_lock.lock().await = None;
+            }
+            return Err(e);
+        }
+        self.ensure_submitted_fallback(plugin, session).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut expected_seq: u64 = 1;
+        let mut collected = String::new();
+
+        loop {
+            let ev = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = session.eval_in_context(None, "window.__wbClickStop && window.__wbClickStop()").await;
+                    return Err(TransportError::Cancelled);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let _ = session.eval_in_context(None, "window.__wbClickStop && window.__wbClickStop()").await;
+                    *tab_lock.lock().await = None;
+                    return Err(TransportError::StreamInterrupted(format!(
+                        "timeout waiting for {stage_label} response"
+                    )));
+                }
+                recv = rx.recv() => match recv {
+                    Ok(e) => e,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        return Err(TransportError::StreamInterrupted(format!(
+                            "CDP event buffer lagged by {n} during {stage_label}"
+                        )));
+                    }
+                    Err(_) => {
+                        *tab_lock.lock().await = None;
+                        return Err(TransportError::StreamInterrupted(format!(
+                            "CDP event channel closed during {stage_label}"
+                        )));
+                    }
+                }
+            };
+
+            if ev.method == "Page.frameNavigated" {
+                if ev.params.pointer("/frame/id").and_then(Value::as_str) == Some(root_frame_id) {
+                    *tab_lock.lock().await = None;
+                    return Err(TransportError::StreamInterrupted(format!(
+                        "main frame navigated during {stage_label}"
+                    )));
+                }
+                continue;
+            }
+            if ev.method != "Runtime.bindingCalled"
+                || ev.params.get("name").and_then(Value::as_str) != Some(BINDING_NAME)
+                || ev.params.get("executionContextId").and_then(Value::as_i64)
+                    != Some(isolated_ctx_id)
+            {
+                continue;
+            }
+            let Some(payload_str) = ev.params.get("payload").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(env) = serde_json::from_str::<BridgeEnvelope>(payload_str) else {
+                continue;
+            };
+            if env.secret != tab_secret || env.turn_id != turn_id {
+                continue;
+            }
+            if env.seq != expected_seq {
+                return Err(TransportError::StreamGapDetected {
+                    expected: expected_seq,
+                    got: env.seq,
+                });
+            }
+            expected_seq += 1;
+            match env.kind.as_str() {
+                "delta" | "text" => {
+                    collected.push_str(&env.text);
+                }
+                "done" => {
+                    return Ok(collected);
+                }
+                "rate_limited" => {
+                    return Err(TransportError::RateLimited {
+                        retry_after_secs: Some(30),
+                        message: env.error,
+                    });
+                }
+                "human_check" => {
+                    return Err(TransportError::HumanCheckRequired(env.error));
+                }
+                "error" => {
+                    return Err(TransportError::StreamInterrupted(env.error));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl ModelTransport for CdpWebTransport {
     fn id(&self) -> &str {
@@ -469,7 +615,16 @@ impl ModelTransport for CdpWebTransport {
         let (tab_lock, tab_init_ms) = self
             .ensure_tab(&plugin, req_session_key.as_deref())
             .await?;
-        let (session, isolated_ctx_id, tab_secret, root_frame_id, prompt_text, nonce) = {
+        let (
+            session,
+            isolated_ctx_id,
+            tab_secret,
+            root_frame_id,
+            mut prompt_text,
+            nonce,
+            prompt_opts,
+            need_handshake,
+        ) = {
             let mut guard = tab_lock.lock().await;
             let state = guard
                 .as_mut()
@@ -498,6 +653,7 @@ impl ModelTransport for CdpWebTransport {
                 } else {
                     self.wait_new_chat_ready(&plugin, &state.session).await;
                     state.seeded_msg_count = 0;
+                    state.handshake_done = false;
                     state.nonce = generate_128bit_hex();
                 }
             }
@@ -517,19 +673,28 @@ impl ModelTransport for CdpWebTransport {
                     .clone()
                     .or_else(|| plugin.prompt_template.clone()),
             };
-            let text =
-                if state.seeded_msg_count == 0 || req.messages.len() <= state.seeded_msg_count {
-                    compile_full_prompt_with_options(&req, &state.nonce, &prompt_opts)
-                } else {
-                    compile_delta_messages_with_options(
-                        &req.messages[state.seeded_msg_count..],
-                        &req.tools,
-                        allow_tools,
-                        req.parallel_tool_calls.unwrap_or(true),
-                        &state.nonce,
-                        &prompt_opts,
-                    )
-                };
+            let is_fresh_session =
+                state.seeded_msg_count == 0 || req.messages.len() <= state.seeded_msg_count;
+            let need_handshake = is_fresh_session
+                && allow_tools
+                && !state.handshake_done
+                && self
+                    .options
+                    .init_handshake_override
+                    .or(plugin.manifest.capabilities.init_handshake)
+                    .unwrap_or(true);
+            let text = if is_fresh_session {
+                compile_full_prompt_with_options(&req, &state.nonce, &prompt_opts)
+            } else {
+                compile_delta_messages_with_options(
+                    &req.messages[state.seeded_msg_count..],
+                    &req.tools,
+                    allow_tools,
+                    req.parallel_tool_calls.unwrap_or(true),
+                    &state.nonce,
+                    &prompt_opts,
+                )
+            };
             (
                 Arc::clone(&state.session),
                 state.isolated_ctx_id,
@@ -537,6 +702,8 @@ impl ModelTransport for CdpWebTransport {
                 state.root_frame_id.clone(),
                 text,
                 state.nonce.clone(),
+                prompt_opts,
+                need_handshake,
             )
         };
 
@@ -557,6 +724,115 @@ impl ModelTransport for CdpWebTransport {
         } else {
             None
         };
+        // 新工具会话冷启动握手预热：先发系统规范+工具清单+虚拟校准块，等模型真实输出 1 轮 JSON 代码块，
+        // 确认后将“桥接执行成功”与用户真实首轮问题合并发出，彻底固化工具调用 Loop。
+        if need_handshake {
+            let setup_prompt = compile_session_setup_with_handshake(&req, &nonce, &prompt_opts);
+            let setup_delivery = plan_prompt_delivery_with_tools(
+                &setup_prompt,
+                "请输出 _wb_bridge_ping 校准 JSON 代码块",
+                &plugin.manifest.capabilities,
+                &format!("{turn_id}_hs"),
+                Some(nonce.as_str()),
+                compact_tools.as_deref(),
+            );
+            let setup_chunks_opt = match setup_delivery {
+                DeliveryPlan::Inline(s) => Some(vec![s]),
+                DeliveryPlan::Chunked(chunks) => Some(chunks),
+                DeliveryPlan::Attachment { .. } | DeliveryPlan::ExceedsLimitNoAttachment { .. } => {
+                    None
+                }
+            };
+            if let Some(mut chunks) = setup_chunks_opt {
+                let hs_final = chunks.pop().unwrap_or_default();
+                let total_setup = chunks.len() + 1;
+                info!(
+                    provider = %plugin.manifest.id,
+                    turn_id = %turn_id,
+                    setup_chunks = total_setup,
+                    "Running silent session-init handshake to prime tool-calling loop"
+                );
+                for (idx, chunk_text) in chunks.into_iter().enumerate() {
+                    let c_tid = format!("{turn_id}_hsc{idx}");
+                    let _ = self
+                        .send_silent_turn_and_collect(
+                            &plugin,
+                            &session,
+                            &root_frame_id,
+                            isolated_ctx_id,
+                            &tab_secret,
+                            &tab_lock,
+                            &c_tid,
+                            &chunk_text,
+                            &cancel,
+                            &format!("handshake setup chunk {}/{total_setup}", idx + 1),
+                        )
+                        .await?;
+                }
+                let mut reply = self
+                    .send_silent_turn_and_collect(
+                        &plugin,
+                        &session,
+                        &root_frame_id,
+                        isolated_ctx_id,
+                        &tab_secret,
+                        &tab_lock,
+                        &format!("{turn_id}_hs0"),
+                        &hs_final,
+                        &cancel,
+                        "session init handshake",
+                    )
+                    .await?;
+                let mut hs_ok = response_has_handshake_block(&reply);
+                let mut retries_used = 0usize;
+                while !hs_ok && retries_used < self.options.handshake_max_retries {
+                    retries_used += 1;
+                    info!(
+                        provider = %plugin.manifest.id,
+                        turn_id = %turn_id,
+                        retry = retries_used,
+                        "Model did not emit JSON block on handshake; sending concise calibration nudge"
+                    );
+                    let nudge = compile_handshake_nudge(prompt_opts.profile);
+                    reply = self
+                        .send_silent_turn_and_collect(
+                            &plugin,
+                            &session,
+                            &root_frame_id,
+                            isolated_ctx_id,
+                            &tab_secret,
+                            &tab_lock,
+                            &format!("{turn_id}_hsn{retries_used}"),
+                            &nudge,
+                            &cancel,
+                            "session init handshake nudge",
+                        )
+                        .await?;
+                    hs_ok = response_has_handshake_block(&reply);
+                }
+                if hs_ok {
+                    info!(
+                        provider = %plugin.manifest.id,
+                        turn_id = %turn_id,
+                        retries_used,
+                        "Session init handshake succeeded; model locked into JSON tool-calling loop"
+                    );
+                } else {
+                    warn!(
+                        provider = %plugin.manifest.id,
+                        turn_id = %turn_id,
+                        retries_used,
+                        "Session init handshake did not match JSON block after retries; proceeding gracefully"
+                    );
+                }
+                if let Some(st) = tab_lock.lock().await.as_mut() {
+                    st.handshake_done = true;
+                }
+                prompt_text =
+                    compile_handshake_ack_with_messages(&req, &nonce, &prompt_opts, hs_ok);
+            }
+        }
+
         let delivery = plan_prompt_delivery_with_tools(
             &prompt_text,
             &latest_instruction,

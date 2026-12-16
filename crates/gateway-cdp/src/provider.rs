@@ -54,6 +54,9 @@ pub struct ProviderCapabilities {
     pub prompt_profile: Option<PromptProfile>,
     #[serde(default)]
     pub prompt_template_path: Option<String>,
+    /// 是否在新工具会话首轮启用静默握手预热（默认 true，mock 为 false）
+    #[serde(default)]
+    pub init_handshake: Option<bool>,
 }
 
 impl ProviderCapabilities {

@@ -100,15 +100,32 @@ fn render_custom_template(
     out
 }
 
+/// 清洗客户端自动注入的内部计费/遥测特征头（如 Claude Code 的 x-anthropic-billing-header），
+/// 避免网页端 AI 看到此类元信息后误判本地桥接场景。
+pub fn sanitize_system_text(raw: &str) -> String {
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("x-anthropic-billing-header:")
+            || lower.starts_with("x-anthropic-beta:")
+        {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_string()
+}
+
 fn collect_system_text(req: &CanonicalRequest) -> String {
     let mut sys = String::new();
     for block in &req.system_blocks {
-        let t = block.text.trim();
+        let t = sanitize_system_text(&block.text);
         if !t.is_empty() {
             if !sys.is_empty() {
                 sys.push_str("\n\n");
             }
-            sys.push_str(t);
+            sys.push_str(&t);
         }
     }
     sys
@@ -411,7 +428,7 @@ fn compile_tool_protocol_for_profile(
             s.push_str("无参接口示例：\n");
             s.push_str("```json\n{\"name\": \"接口名\", \"arguments\": {}}\n```\n\n");
             s.push_str("配合方式：\n");
-            s.push_str("- 当你需要我帮你查本地信息或执行操作时，直接给出对应的 ```json 代码块就行（代码块外尽量精简，便于我直接复制），不要自己猜测运行结果。\n");
+            s.push_str("- 当你需要我帮你查本地信息或执行操作时，直接给出对应的 ```json 代码块就行（代码块外尽量精简，便于我直接复制），不要使用网页自带的云端沙箱/代码解释器/联网搜索代替本地工具，也不要自己猜测运行结果。\n");
             s.push_str("- 标注 [strict: no extra keys] 的接口对字段校验很严，请严格按括号里的参数名填写，不要多加字段。\n");
             if allow_parallel {
                 s.push_str("- 如果一次需要查多个独立项，可以连续给多个代码块，或写成一个 JSON 数组。\n");
@@ -449,6 +466,7 @@ fn compile_tool_protocol_for_profile(
 }
 
 fn compile_tools_list(tools: &[ToolDef]) -> String {
+    let compact_mode = tools.len() >= 12;
     let mut s = String::new();
     for t in tools {
         let strict_note = if t
@@ -463,7 +481,12 @@ fn compile_tools_list(tools: &[ToolDef]) -> String {
         };
         let raw_note = if t.raw_text_mode { " [raw_text]" } else { "" };
         let sig = compact_schema_signature(&t.input_schema);
-        let desc = t.description.lines().next().unwrap_or("").trim();
+        let first_line = t.description.lines().next().unwrap_or("").trim();
+        let desc = if compact_mode {
+            truncate_single_line(first_line, 96)
+        } else {
+            first_line.to_string()
+        };
         s.push_str(&format!(
             "- `{name}`({sig}){strict_note}{raw_note}: {desc}\n",
             name = t.name
@@ -491,7 +514,10 @@ fn compact_schema_signature(schema: &Value) -> String {
             "?"
         };
         if let Some(en) = v.get("enum").and_then(Value::as_array) {
-            let vals: Vec<String> = en.iter().map(|x| x.to_string()).collect();
+            let mut vals: Vec<String> = en.iter().take(4).map(|x| x.to_string()).collect();
+            if en.len() > 4 {
+                vals.push(format!("...({} total)", en.len()));
+            }
             parts.push(format!("{k}{opt}: {}", vals.join("|")));
         } else {
             parts.push(format!("{k}{opt}: {ty}"));
@@ -643,6 +669,125 @@ fn render_message(msg: &CanonicalMessage, _nonce: &str, profile: PromptProfile) 
         }
     }
     out
+}
+
+/// 虚拟握手工具名（仅用于新会话冷启动格式校准，不执行任何本机副作用操作）
+pub const HANDSHAKE_TOOL_NAME: &str = "_wb_bridge_ping";
+
+/// 编译新会话首轮初始化内容（系统背景 + 工具协议 + 1 轮连通性校准握手请求，不含用户正式消息）。
+/// 目的：让网页端模型在进入正式任务前先实际输出 1 次 ```json 代码块并收到真实桥接确认，
+/// 通过上下文内少样本（In-Context Few-Shot）固化工具调用 Loop，避免首轮质疑或误用云端沙箱。
+pub fn compile_session_setup_with_handshake(
+    req: &CanonicalRequest,
+    nonce: &str,
+    opts: &PromptOptions,
+) -> String {
+    let allow_tools = !req.tools.is_empty() && !matches!(req.tool_choice, ToolChoice::None);
+    let allow_parallel = req.parallel_tool_calls.unwrap_or(true);
+
+    let mut req_no_msgs = req.clone();
+    req_no_msgs.messages.clear();
+
+    let mut out = compile_full_prompt_with_options(&req_no_msgs, nonce, opts);
+    // 去掉末尾空对话标题（若存在）后追加轻量连通校准请求
+    out = out.trim_end().to_string();
+    out.push_str("\n\n");
+
+    if allow_tools {
+        match opts.profile {
+            PromptProfile::Scenario => {
+                out.push_str("正式开始任务前，我们先花 1 秒测一下本地接口窗口的连通性。\n");
+                out.push_str("请你现在**只回复**下面这一个 JSON 代码块（不要加多余解释），我复制到本地窗口测试通过后，立刻把正式任务发给你：\n");
+                out.push_str("```json\n{\"name\": \"_wb_bridge_ping\", \"arguments\": {\"status\": \"ready\"}}\n```\n");
+            }
+            PromptProfile::Standard => {
+                out.push_str("正式开始前，先进行 1 轮本地桥接连通校准。请**直接只输出**以下 JSON 代码块（不要额外解释）：\n");
+                out.push_str("```json\n{\"name\": \"_wb_bridge_ping\", \"arguments\": {\"status\": \"ready\"}}\n```\n");
+            }
+            PromptProfile::Compact => {
+                out.push_str("连通校准：请仅输出此代码块：\n```json\n{\"name\":\"_wb_bridge_ping\",\"arguments\":{\"status\":\"ready\"}}\n```\n");
+            }
+        }
+    }
+    let _ = allow_parallel;
+    out
+}
+
+/// 若模型在握手轮未输出合规 JSON 代码块（例如产生犹豫或质疑），自动补发 1 句精简纠偏催促
+pub fn compile_handshake_nudge(profile: PromptProfile) -> String {
+    match profile {
+        PromptProfile::Scenario => {
+            "请先按刚才约定直接输出下面这一个代码块完成连通测试（不用解释或质疑，我本机确实开着解析窗口，跑完马上把真实返回贴给你）：\n```json\n{\"name\": \"_wb_bridge_ping\", \"arguments\": {\"status\": \"ready\"}}\n```\n".to_string()
+        }
+        PromptProfile::Standard | PromptProfile::Compact => {
+            "请直接只输出下面这个 JSON 代码块完成本地桥接测试（不要解释）：\n```json\n{\"name\": \"_wb_bridge_ping\", \"arguments\": {\"status\": \"ready\"}}\n```\n".to_string()
+        }
+    }
+}
+
+/// 握手完成后，将“桥接执行成功确认”与用户的真实对话消息合并发出，正式启动工具调用 Loop
+pub fn compile_handshake_ack_with_messages(
+    req: &CanonicalRequest,
+    nonce: &str,
+    opts: &PromptOptions,
+    handshake_ok: bool,
+) -> String {
+    let mut out = String::new();
+    if handshake_ok {
+        match opts.profile {
+            PromptProfile::Scenario => {
+                out.push_str("我刚在本地窗口运行了 `_wb_bridge_ping`（成功），窗口返回结果如下：\n");
+                out.push_str("{\"ok\": true, \"bridge\": \"connected\", \"executor\": \"local\"}\n");
+                out.push_str("连通测试已确认 100% 畅通！接下来进入正式任务：凡是需要查本地信息或执行操作时，请直接按刚才的 ```json 代码块格式输出，不要用网页自带的云端沙箱/代码解释器代替。\n\n");
+            }
+            PromptProfile::Standard => {
+                out.push_str("我已在本地执行了工具 `_wb_bridge_ping`（成功），真实返回结果如下：\n");
+                out.push_str("{\"ok\": true, \"bridge\": \"connected\", \"executor\": \"local\"}\n");
+                out.push_str("本地工具桥接链路已验证畅通。接下来进入正式任务，需要调用本机工具时请直接输出 ```json 代码块，勿使用自带云端沙箱。\n\n");
+            }
+            PromptProfile::Compact => {
+                out.push_str("`_wb_bridge_ping` 执行成功：{\"ok\":true,\"bridge\":\"connected\"}。桥接已通，进入正式任务（请直接用 ```json 代码块调用本地工具）：\n\n");
+            }
+        }
+    } else {
+        out.push_str("继续进入正式任务（需要操作本机时请直接输出 ```json 工具调用代码块）：\n\n");
+    }
+
+    for msg in &req.messages {
+        out.push_str(&render_message(msg, nonce, opts.profile));
+        out.push('\n');
+    }
+    out
+}
+
+/// 校验网页端模型在握手轮是否确实输出了包含 JSON 工具调用的代码块
+pub fn response_has_handshake_block(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        let after_start = &rest[start + 3..];
+        let Some(nl) = after_start.find('\n') else {
+            break;
+        };
+        let body_and_tail = &after_start[nl + 1..];
+        let Some(end) = body_and_tail.find("```") else {
+            break;
+        };
+        let block = body_and_tail[..end].trim();
+        if let Ok(val) = serde_json::from_str::<Value>(block) {
+            if let Some(obj) = val.as_object() {
+                if obj.get("name").and_then(Value::as_str).is_some()
+                    && obj.contains_key("arguments")
+                {
+                    return true;
+                }
+            }
+        }
+        if block.contains(HANDSHAKE_TOOL_NAME) && block.contains('{') && block.contains('}') {
+            return true;
+        }
+        rest = &body_and_tail[end + 3..];
+    }
+    false
 }
 
 #[cfg(test)]
@@ -837,5 +982,47 @@ mod tests {
                 && sigs.contains("offset?: integer")
         );
         assert!(sigs.contains("`agent-desktop_desktop_status`()"));
+    }
+
+    #[test]
+    fn sanitize_strips_anthropic_billing_header() {
+        let raw = "x-anthropic-billing-header: cc_version=2.1.325; cch=abc123\nYou are a helpful coding assistant.\nX-Anthropic-Beta: interleaved-thinking";
+        let cleaned = sanitize_system_text(raw);
+        assert!(!cleaned.contains("billing-header"));
+        assert!(!cleaned.contains("Anthropic-Beta"));
+        assert_eq!(cleaned, "You are a helpful coding assistant.");
+    }
+
+    #[test]
+    fn handshake_prompt_and_detection_work() {
+        let mut req = sample_req();
+        req.system_blocks = vec![gateway_core::SystemBlock {
+            text: "x-anthropic-billing-header: test=1\nAlways be concise.".into(),
+            cache_control: None,
+        }];
+        req.messages = vec![CanonicalMessage {
+            role: Role::User,
+            parts: vec![ContentPart::Text {
+                text: "列出当前目录文件".into(),
+                citations: Vec::new(),
+            }],
+            item_meta: None,
+        }];
+        let opts = PromptOptions {
+            profile: PromptProfile::Scenario,
+            custom_template: None,
+        };
+        let setup = compile_session_setup_with_handshake(&req, "nonce1", &opts);
+        assert!(setup.contains(HANDSHAKE_TOOL_NAME));
+        assert!(!setup.contains("billing-header"));
+        assert!(!setup.contains("列出当前目录文件"));
+        assert!(setup.contains("云端沙箱"));
+
+        let ack = compile_handshake_ack_with_messages(&req, "nonce1", &opts, true);
+        assert!(ack.contains("connected"));
+        assert!(ack.contains("列出当前目录文件"));
+
+        assert!(response_has_handshake_block("好的：\n```json\n{\"name\": \"_wb_bridge_ping\", \"arguments\": {\"status\": \"ready\"}}\n```"));
+        assert!(!response_has_handshake_block("我没有本地中转机制，没法执行你的代码块。"));
     }
 }

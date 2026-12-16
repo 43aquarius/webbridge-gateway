@@ -18,6 +18,7 @@
     "file_input_selector": "#file-upload",
     "send_button_selector": "#send-btn",
     "attachment_ready_timeout_secs": 10,
-    "new_chat_ready_timeout_ms": 2000
+    "new_chat_ready_timeout_ms": 2000,
+    "init_handshake": false
   }
 }

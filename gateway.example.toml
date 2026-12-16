@@ -39,9 +39,15 @@ tool_parse_policy = "fallback_to_text"
 # profile = "scenario"
 # 也支持指定自定义 Markdown 模板文件（支持 {{SYSTEM_INSTRUCTIONS}} / {{TOOL_PROTOCOL}} / {{TOOLS_LIST}} / {{CONVERSATION}}）：
 # template_path = "./prompts/custom.md"
+# 新工具会话首轮自动静默握手预热（先让模型输出 1 轮校准 JSON 块并回传成功确认，固化工具调用 Loop、减少首轮质疑或误用云端沙箱）：
+# 留空（默认）= 自动按 Provider manifest.json（yuanbao/deepseek 默认开启，mock 关闭）；设为 false 可关闭以省去首轮 ~3 秒预热
+# init_handshake = true
+# 握手轮未输出合规 JSON 块时的最大自动纠偏次数（默认 1）
+# handshake_max_retries = 1
 # 还可按单个 Provider 覆写，例如：
 # [prompt.providers.yuanbao]
 # profile = "scenario"
+# init_handshake = true
 
 [session]
 # 单个 Provider 最多并发维护的会话标签页数量（按 session_id / agent_id 隔离）

@@ -203,6 +203,10 @@ struct ProviderPromptOverride {
     profile: Option<PromptProfile>,
     #[serde(default)]
     template_path: Option<PathBuf>,
+    #[serde(default)]
+    init_handshake: Option<bool>,
+    #[serde(default)]
+    handshake_max_retries: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -213,6 +217,12 @@ struct PromptSection {
     /// 全局自定义提示词模板文件路径（可选）
     #[serde(default)]
     template_path: Option<PathBuf>,
+    /// 是否在新工具会话首轮启用静默握手预热（留空默认跟随 Provider manifest，yuanbao/deepseek 为 true）
+    #[serde(default)]
+    init_handshake: Option<bool>,
+    /// 握手预热未输出合规 JSON 代码块时的最大自动纠偏次数（默认 1）
+    #[serde(default)]
+    handshake_max_retries: Option<usize>,
     /// 按 Provider ID 细粒度覆盖，例如 [prompt.providers.yuanbao]
     #[serde(default)]
     providers: HashMap<String, ProviderPromptOverride>,
@@ -827,6 +837,13 @@ async fn run_gateway(
                 .and_then(|o| o.profile)
                 .or(cfg.prompt.profile),
             prompt_template_override: provider_prompt_template,
+            init_handshake_override: prov_override
+                .and_then(|o| o.init_handshake)
+                .or(cfg.prompt.init_handshake),
+            handshake_max_retries: prov_override
+                .and_then(|o| o.handshake_max_retries)
+                .or(cfg.prompt.handshake_max_retries)
+                .unwrap_or(1),
         };
         let tr = Arc::new(CdpWebTransport::new_with_options(
             cfg.cdp.debug_base_url.clone(),

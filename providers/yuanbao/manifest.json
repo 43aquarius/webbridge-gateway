@@ -21,6 +21,7 @@
     "send_button_selector": "#yuanbao-send-btn, [class*=\"SendButton_sendButton\"]",
     "attachment_ready_timeout_secs": 20,
     "new_chat_ready_timeout_ms": 3000,
+    "init_handshake": true,
     "delivery_mode": "chunked",
     "max_chunks_per_turn": 12,
     "prompt_profile": "scenario"
