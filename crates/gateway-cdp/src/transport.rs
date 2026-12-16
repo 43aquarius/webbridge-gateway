@@ -454,6 +454,7 @@ fn build_isolated_relay_js(channel_event: &str, tab_secret: &str) -> String {
     )
 }
 
+impl CdpWebTransport {
     /// 在网页端静默发送一轮文本并等待完整生成结束（不向客户端输出中间内容），返回模型回复全文。
     /// 供分段发送确认与新会话初始化握手预热复用。
     #[allow(clippy::too_many_arguments)]
