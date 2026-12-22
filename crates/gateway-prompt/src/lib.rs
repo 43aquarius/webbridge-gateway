@@ -288,17 +288,17 @@ pub fn compile_delta_messages_with_options(
         match opts.profile {
             PromptProfile::Standard => {
                 out.push_str(&format!(
-                    "\n（本机工具执行器已就绪：需要操作本机或调用工具时，请直接输出代码块 ```json\\n{{\"name\":\"工具名\",\"arguments\":{{...}}}}\\n```，无参写 `\"arguments\":{{}}`，不要输出多余解释；我会在本机真实执行并立即把结果发回给你。{parallel_note}可用工具：{tool_names}）\n"
+                    "\n（本机工具执行器已就绪：需要操作本机或调用工具时，请直接输出代码块 ```json\\n{{\"name\":\"工具名\",\"arguments\":{{...}}}}\\n```，无参写 `\"arguments\":{{}}`，不要输出多余解释；我会在本机真实执行并立即把结果发回给你。注意：凡输出调用 JSON 块都会立刻自动执行，示例、可选建议、需确认操作或最终总结严禁写成调用 JSON 块；单次调用约 60 秒超时，勿同步运行长耗时阻塞命令。{parallel_note}可用工具：{tool_names}）\n"
                 ));
             }
             PromptProfile::Scenario => {
                 out.push_str(&format!(
-                    "\n（如果下一步需要我在本地窗口运行接口，请直接写出 ```json\\n{{\"name\":\"接口名\",\"arguments\":{{...}}}}\\n``` 代码块，无参写 `\"arguments\":{{}}`，我执行完马上把输出贴回给你。{parallel_note}可用接口：{tool_names}）\n"
+                    "\n（如果下一步需要我在本地窗口运行接口，请直接写出 ```json\\n{{\"name\":\"接口名\",\"arguments\":{{...}}}}\\n``` 代码块，无参写 `\"arguments\":{{}}`，我执行完马上把输出贴回给你。注意：任何调用 JSON 块都会被本地程序立刻自动执行，如果只是给我的可选建议、待确认命令或已得出最终结论，严禁写成调用 JSON 块；单次执行约 60 秒超时，请勿同步运行全盘扫描等长耗时阻塞命令。{parallel_note}可用接口：{tool_names}）\n"
                 ));
             }
             PromptProfile::Compact => {
                 out.push_str(&format!(
-                    "\n（调用格式：```json {{\"name\":\"...\",\"arguments\":{{}}}} ```；可用：{tool_names}）\n"
+                    "\n（调用格式：```json {{\"name\":\"...\",\"arguments\":{{}}}} ```；注意：调用 JSON 块会立即自动执行，建议/总结勿用，且避开 >60s 阻塞命令；可用：{tool_names}）\n"
                 ));
             }
         }
@@ -414,6 +414,8 @@ fn compile_tool_protocol_for_profile(
             s.push_str("协作规则：\n");
             s.push_str("- 需要调用工具时，直接输出代码块并等待我回传结果，代码块外尽量不要写多余说明，也不要编造工具输出。\n");
             s.push_str("- 请勿回复“云端无法访问本机”或使用网页端自带云端沙盒；你输出的调用代码块会由我的本地客户端真实执行。\n");
+            s.push_str("- 重要：回复中凡是包含 \"name\" 与 \"arguments\" 的 ```json 代码块都会被本地客户端**立刻自动执行**。如果某条命令只是仅供用户参考的示例、可选建议、需先确认再执行的操作，或任务已结束给出最终总结，严禁写成工具调用 JSON 块（请改用普通文字或对应语言代码块说明）。\n");
+            s.push_str("- 单次工具调用存在约 60 秒同步超时上限：请勿直接同步运行耗时极长的阻塞命令（如全盘杀毒扫描、大型构建或长时下载）；若确需执行，请拆分为短命令、改为后台异步启动，或仅以普通文本建议用户手动运行。\n");
             s.push_str("- 标注 [strict: no extra keys] 的工具请严格按参数列表传参，不要添加额外字段。\n");
             if allow_parallel {
                 s.push_str("- 可在同一次回复中输出多个代码块或 JSON 数组来批量调用独立工具。\n");
@@ -429,6 +431,8 @@ fn compile_tool_protocol_for_profile(
             s.push_str("```json\n{\"name\": \"接口名\", \"arguments\": {}}\n```\n\n");
             s.push_str("配合方式：\n");
             s.push_str("- 当你需要我帮你查本地信息或执行操作时，直接给出对应的 ```json 代码块就行（代码块外尽量精简，便于我直接复制），不要使用网页自带的云端沙箱/代码解释器/联网搜索代替本地工具，也不要自己猜测运行结果。\n");
+            s.push_str("- 重要：只要回复中出现包含 \"name\" 与 \"arguments\" 的 ```json 代码块，我的本地程序就会**立刻自动执行**，不会停下来等我人工确认。如果某条命令只是给我的可选建议、示例、需要我先确认后再跑，或者你已经给出最终结论无需再执行操作，严禁写成工具调用 JSON 块，请改用普通文字或 ```powershell / ```bash 代码块展示。\n");
+            s.push_str("- 本地窗口单次同步执行有约 60 秒超时上限：请勿直接同步运行全盘扫描、大型编译/下载等长耗时阻塞命令；若确需执行，请拆分为短耗时命令、改为后台异步启动，或仅用普通文字建议我自行手动运行。\n");
             s.push_str("- 标注 [strict: no extra keys] 的接口对字段校验很严，请严格按括号里的参数名填写，不要多加字段。\n");
             if allow_parallel {
                 s.push_str("- 如果一次需要查多个独立项，可以连续给多个代码块，或写成一个 JSON 数组。\n");
@@ -440,6 +444,7 @@ fn compile_tool_protocol_for_profile(
             s.push_str("### 工具接口（JSON 代码块调用）\n");
             s.push_str("需要本地执行时直接输出：```json\n{\"name\":\"TOOL_NAME\",\"arguments\":{}}\n```\n");
             s.push_str("- 仅输出调用块并等结果，勿编造输出；`[strict: no extra keys]` 禁多传字段。\n");
+            s.push_str("- 凡输出调用 JSON 块即会立刻自动执行；示例、可选建议、待确认命令或最终总结严禁使用调用 JSON 块；单次约 60s 超时，勿同步运行长耗时阻塞命令。\n");
             if !allow_parallel {
                 s.push_str("- 每轮最多 1 个调用。\n");
             }
@@ -1024,5 +1029,30 @@ mod tests {
 
         assert!(response_has_handshake_block("好的：\n```json\n{\"name\": \"_wb_bridge_ping\", \"arguments\": {\"status\": \"ready\"}}\n```"));
         assert!(!response_has_handshake_block("我没有本地中转机制，没法执行你的代码块。"));
+    }
+
+    #[test]
+    fn prompt_and_delta_include_auto_exec_and_timeout_guardrails() {
+        let req = sample_req();
+        for profile in [PromptProfile::Scenario, PromptProfile::Standard, PromptProfile::Compact] {
+            let opts = PromptOptions {
+                profile,
+                custom_template: None,
+            };
+            let full = compile_full_prompt_with_options(&req, "abc", &opts);
+            assert!(full.contains("立刻自动执行"), "missing auto-exec rule in {profile:?}");
+            assert!(full.contains("60"), "missing 60s timeout rule in {profile:?}");
+
+            let delta = compile_delta_messages_with_options(
+                &req.messages,
+                &req.tools,
+                true,
+                true,
+                "abc",
+                &opts,
+            );
+            assert!(delta.contains("自动执行"), "missing auto-exec delta reminder in {profile:?}");
+            assert!(delta.contains("60"), "missing 60s timeout delta reminder in {profile:?}");
+        }
     }
 }
