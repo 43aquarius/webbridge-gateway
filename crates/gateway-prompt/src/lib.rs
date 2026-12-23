@@ -836,6 +836,7 @@ mod tests {
             identity: RequestIdentity::default(),
             protocol: IngressProtocol::OpenAiChat,
             model: "web/yuanbao".into(),
+            web_model: None,
             stream: false,
             system_blocks: vec![SystemBlock {
                 text: "Be concise and accurate.".into(),

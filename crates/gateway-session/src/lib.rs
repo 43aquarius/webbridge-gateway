@@ -34,6 +34,7 @@ mod tests {
             },
             protocol: IngressProtocol::OpenAiChat,
             model: "web/deepseek".into(),
+            web_model: None,
             stream: true,
             system_blocks: Vec::new(),
             messages: msgs

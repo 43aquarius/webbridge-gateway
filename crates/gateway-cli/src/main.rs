@@ -36,7 +36,7 @@ use tracing::{info, warn};
 #[derive(Parser)]
 #[command(
     name = "webbridge",
-    about = "WebBridge Gateway - Bridge AI Web Sessions (DeepSeek / Yuanbao) to OpenAI API"
+    about = "WebBridge Gateway - Bridge AI Web Sessions (DeepSeek / Yuanbao / Qwen / Doubao) to OpenAI/Anthropic API"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -231,6 +231,10 @@ struct PromptSection {
 #[derive(Debug, Deserialize)]
 struct ModelSection {
     provider: String,
+    #[serde(default)]
+    web_model: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 fn default_heartbeat() -> u64 {
@@ -844,6 +848,11 @@ async fn run_gateway(
                 .and_then(|o| o.handshake_max_retries)
                 .or(cfg.prompt.handshake_max_retries)
                 .unwrap_or(1),
+            default_web_model: m.web_model.clone(),
+            default_reasoning_effort: m
+                .reasoning_effort
+                .as_deref()
+                .map(gateway_core::normalize_reasoning_effort),
         };
         let tr = Arc::new(CdpWebTransport::new_with_options(
             cfg.cdp.debug_base_url.clone(),
@@ -1008,6 +1017,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let echo: Arc<dyn ModelTransport> = Arc::new(ProbeEchoTransport);
             transports.insert("web/deepseek".into(), Arc::clone(&echo));
             transports.insert("web/yuanbao".into(), Arc::clone(&echo));
+            transports.insert("web/qwen".into(), Arc::clone(&echo));
+            transports.insert("web/doubao".into(), Arc::clone(&echo));
             transports.insert("web/mock".into(), Arc::clone(&echo));
 
             let state = AppState {

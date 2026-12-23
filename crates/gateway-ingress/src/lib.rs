@@ -12,7 +12,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use gateway_core::{DisconnectPolicy, ModelTransport, RequestIdentity};
+use gateway_core::{parse_web_model_spec, CanonicalRequest, DisconnectPolicy, ModelTransport, RequestIdentity};
 use gateway_scheduler::StabilityScheduler;
 use gateway_session::SessionStore;
 use replay::TurnManager;
@@ -229,6 +229,38 @@ pub(crate) fn capture_golden_fixture(
     if let Ok(pretty) = serde_json::to_string_pretty(&record) {
         let _ = std::fs::write(path, pretty);
     }
+}
+
+
+/// 按精确模型名、或动态语法 `web/<provider>[/<web_model>][@<effort>]` 解析目标 Transport，
+/// 并将解析出的网页子模型与推理强度写回 `CanonicalRequest`（显式 API 参数优先于 `@effort` 后缀）。
+pub(crate) fn resolve_transport_for_request(
+    state: &AppState,
+    canonical: &mut CanonicalRequest,
+) -> Option<Arc<dyn ModelTransport>> {
+    if let Some(tr) = state.transports.get(&canonical.model) {
+        return Some(Arc::clone(tr));
+    }
+
+    let (base_model, parsed_web_model, parsed_effort) = parse_web_model_spec(&canonical.model);
+    if canonical.web_model.is_none() {
+        canonical.web_model = parsed_web_model;
+    }
+    if canonical.reasoning.effort.is_none() {
+        if let Some(eff) = parsed_effort {
+            let enabled = eff != "none";
+            if canonical.reasoning.enabled.is_none() {
+                canonical.reasoning.enabled = Some(enabled);
+            }
+            canonical.reasoning.effort = Some(eff);
+        }
+    }
+
+    state
+        .transports
+        .get(&base_model)
+        .or_else(|| state.transports.get(&state.default_model))
+        .cloned()
 }
 
 async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {

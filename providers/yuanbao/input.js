@@ -218,4 +218,125 @@
     }
     return false;
   };
+
+  function isToggleActive(el) {
+    if (!el) return false;
+    if (el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-checked') === 'true') return true;
+    const dsState = String(el.getAttribute('data-state') || '').toLowerCase();
+    if (dsState === 'on' || dsState === 'checked' || dsState === 'active') return true;
+    if (el.getAttribute('data-selected') === 'true' || el.getAttribute('data-active') === 'true') return true;
+    const cls = String(el.className || '').toLowerCase();
+    if (/(?:^|[\s_-])(active|selected|checked|is-active|enabled)(?:$|[\s_-])/.test(cls)) return true;
+    return false;
+  }
+
+  function matchYuanbaoModel(label, target) {
+    const l = String(label || '').toLowerCase();
+    const t = String(target || '').toLowerCase();
+    if (!l || !t) return false;
+    if (l.includes(t)) return true;
+    if ((t === 'hunyuan' || t === 'hy' || t === 't1') && (l.includes('混元') || l.includes('hunyuan'))) return true;
+    if ((t === 'deepseek' || t === 'ds' || t === 'r1') && l.includes('deepseek')) return true;
+    return false;
+  }
+
+  window.__wbConfigureModelAndEffort = async function (opts) {
+    const res = { ok: true, model_applied: false, effort_applied: false, detail: [] };
+    if (!opts || typeof opts !== 'object') return res;
+
+    const getLbl = (el) =>
+      (el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    // 1) Switch model (Hunyuan 混元 / DeepSeek)
+    if (opts.model && String(opts.model).trim()) {
+      const target = String(opts.model).trim().toLowerCase();
+      const btns = document.querySelectorAll('button, div[role="button"], span[role="button"]');
+      let trigger = null;
+      for (const el of btns) {
+        if (!isVisible(el)) continue;
+        const lbl = getLbl(el);
+        if (!lbl || lbl.length > 32) continue;
+        if (/混元|hunyuan|deepseek/i.test(lbl) && !/深度思考/.test(lbl)) {
+          trigger = el;
+          break;
+        }
+      }
+      if (trigger) {
+        const curLbl = getLbl(trigger);
+        if (matchYuanbaoModel(curLbl, target)) {
+          res.model_applied = true;
+          res.current_model = curLbl;
+          res.detail.push('model already matched: ' + curLbl);
+        } else {
+          trigger.click();
+          await new Promise((r) => setTimeout(r, 180));
+          const items = document.querySelectorAll('[role="menuitem"], [role="option"], li, button, div[role="button"]');
+          let matched = null;
+          for (const item of items) {
+            if (!isVisible(item) || item === trigger) continue;
+            const lbl = getLbl(item);
+            if (!lbl || lbl.length > 64) continue;
+            if (matchYuanbaoModel(lbl, target)) {
+              matched = item;
+              break;
+            }
+          }
+          if (matched) {
+            matched.click();
+            await new Promise((r) => setTimeout(r, 120));
+            res.model_applied = true;
+            res.current_model = getLbl(matched);
+            res.detail.push('switched model to ' + res.current_model);
+          } else {
+            try {
+              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            } catch (_) {}
+            res.detail.push('model option not found: ' + opts.model);
+          }
+        }
+      } else {
+        res.detail.push('model selector not found');
+      }
+    }
+
+    // 2) Switch DeepThink (深度思考)
+    const effort = opts.effort ? String(opts.effort).trim().toLowerCase() : '';
+    const wantThinking =
+      typeof opts.thinking === 'boolean'
+        ? opts.thinking
+        : effort
+        ? effort !== 'none' && effort !== 'off'
+        : null;
+
+    if (wantThinking !== null) {
+      const btns = document.querySelectorAll('button, div[role="button"], span[role="button"]');
+      let thinkBtn = null;
+      for (const el of btns) {
+        if (!isVisible(el)) continue;
+        const lbl = getLbl(el).toLowerCase();
+        if (!lbl || lbl.length > 28) continue;
+        if (lbl.includes('深度思考') || lbl.includes('deep think') || lbl === '思考') {
+          thinkBtn = el;
+          break;
+        }
+      }
+      if (thinkBtn) {
+        const active = isToggleActive(thinkBtn);
+        if (active !== wantThinking) {
+          thinkBtn.click();
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        res.effort_applied = true;
+        res.thinking_enabled = wantThinking;
+        res.detail.push('deepthink=' + wantThinking);
+      } else {
+        res.detail.push('deepthink toggle not found');
+      }
+    }
+
+    res.detail = res.detail.join('; ');
+    return res;
+  };
 })();

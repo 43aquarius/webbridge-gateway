@@ -77,5 +77,17 @@ provider = "deepseek"
 [models."web/yuanbao"]
 provider = "yuanbao"
 
+[models."web/qwen"]
+provider = "qwen"
+
+[models."web/doubao"]
+provider = "doubao"
+
 [models."web/mock"]
 provider = "mock"
+
+# 可选：静态预置网页版子模型与思考强度（也支持直接传动态模型名如 web/yuanbao/deepseek@high、web/qwen/qwen3-max@none、web/doubao@high）
+# [models."web/yuanbao-deepseek"]
+# provider = "yuanbao"
+# web_model = "DeepSeek"
+# reasoning_effort = "high"

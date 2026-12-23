@@ -93,16 +93,12 @@ pub async fn create_message(
         .and_then(Value::as_str);
 
     let identity = extract_identity(&headers, &token_scope, body_user, None, None);
-    let canonical = match build_canonical_from_anthropic(&msg_id, identity, &headers, &parsed, raw_body) {
+    let mut canonical = match build_canonical_from_anthropic(&msg_id, identity, &headers, &parsed, raw_body) {
         Ok(c) => c,
         Err(e) => return error_to_anthropic_http(&e),
     };
 
-    let transport = state
-        .transports
-        .get(&canonical.model)
-        .or_else(|| state.transports.get(&state.default_model))
-        .cloned();
+    let transport = crate::resolve_transport_for_request(&state, &mut canonical);
     let Some(transport) = transport else {
         return (
             StatusCode::NOT_FOUND,
@@ -808,6 +804,7 @@ fn build_canonical_from_anthropic(
         identity,
         protocol: IngressProtocol::AnthropicMessages,
         model: req.model.clone(),
+        web_model: None,
         stream: req.stream,
         system_blocks,
         messages,
@@ -823,7 +820,13 @@ fn build_canonical_from_anthropic(
         },
         reasoning: ReasoningConfig {
             enabled: thinking_enabled,
-            effort: None,
+            effort: match (thinking_enabled, budget_tokens) {
+                (Some(false), _) => Some("none".to_string()),
+                (Some(true), Some(b)) if b < 4000 => Some("low".to_string()),
+                (Some(true), Some(b)) if b < 12000 => Some("medium".to_string()),
+                (Some(true), _) => Some("high".to_string()),
+                _ => None,
+            },
             budget_tokens,
         },
         extensions: ProtocolExtensions {

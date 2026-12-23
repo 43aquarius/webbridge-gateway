@@ -144,6 +144,7 @@ mod tests {
             identity: RequestIdentity::default(),
             protocol: IngressProtocol::OpenAiChat,
             model: "web/deepseek".into(),
+            web_model: None,
             stream: false,
             system_blocks: vec![SystemBlock {
                 text: system.into(),

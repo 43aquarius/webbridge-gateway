@@ -63,6 +63,8 @@ struct ChatCompletionsRequest {
     prompt_cache_key: Option<String>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
 }
 
 pub async fn chat_completions(
@@ -116,7 +118,7 @@ pub async fn chat_completions(
         None,
     );
 
-    let canonical = match build_canonical(&request_id, idempotency_key.clone(), identity, &parsed, raw_body) {
+    let mut canonical = match build_canonical(&request_id, idempotency_key.clone(), identity, &parsed, raw_body) {
         Ok(c) => c,
         Err(e) => return error_to_http_response(&e),
     };
@@ -139,11 +141,7 @@ pub async fn chat_completions(
         );
     }
 
-    let transport = state
-        .transports
-        .get(&canonical.model)
-        .or_else(|| state.transports.get(&state.default_model))
-        .cloned();
+    let transport = crate::resolve_transport_for_request(&state, &mut canonical);
 
     let Some(transport) = transport else {
         return (
@@ -898,6 +896,7 @@ fn build_canonical(
         identity,
         protocol: IngressProtocol::OpenAiChat,
         model: req.model.clone(),
+        web_model: None,
         stream: req.stream,
         system_blocks,
         messages,
@@ -911,10 +910,24 @@ fn build_canonical(
             top_p: req.top_p,
             stop_sequences,
         },
-        reasoning: ReasoningConfig {
-            enabled: req.reasoning_effort.as_ref().map(|e| e != "none"),
-            effort: req.reasoning_effort.clone(),
-            budget_tokens: None,
+        reasoning: {
+            let norm_effort = req
+                .reasoning_effort
+                .as_deref()
+                .map(gateway_core::normalize_reasoning_effort);
+            let enabled = norm_effort
+                .as_deref()
+                .map(|e| e != "none")
+                .or(req.enable_thinking);
+            let effort = norm_effort.or_else(|| {
+                req.enable_thinking
+                    .map(|b| if b { "high".to_string() } else { "none".to_string() })
+            });
+            ReasoningConfig {
+                enabled,
+                effort,
+                budget_tokens: None,
+            }
         },
         extensions: ProtocolExtensions::default(),
         raw_body_passthrough: Some(raw_body),

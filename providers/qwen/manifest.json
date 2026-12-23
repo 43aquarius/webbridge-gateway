@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "qwen",
+  "name": "Qwen Web (千问)",
+  "tier": "tier1_dedicated",
+  "home_url": "https://www.qianwen.com/",
+  "url_patterns": [
+    "https://www.qianwen.com/*",
+    "https://qianwen.com/*",
+    "https://tongyi.aliyun.com/*",
+    "https://chat.qwen.ai/*"
+  ],
+  "allow_tool_calling": true,
+  "allow_iframes": false,
+  "attach_workers": false,
+  "capabilities": {
+    "supports_attachments": true,
+    "max_attachments_per_turn": 10,
+    "max_inline_chars": 2500,
+    "max_turn_inline_chars": 36000,
+    "supports_thinking_stream": true,
+    "preferred_input_mode": "cdp_insert_text",
+    "file_input_selector": "input[type=\"file\"]",
+    "attachment_ready_timeout_secs": 20,
+    "new_chat_ready_timeout_ms": 3000,
+    "delivery_mode": "chunked",
+    "max_chunks_per_turn": 12,
+    "prompt_profile": "scenario",
+    "init_handshake": true
+  }
+}

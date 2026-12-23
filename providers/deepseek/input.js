@@ -99,4 +99,77 @@
     }
     return false;
   };
+
+  function isToggleActive(el) {
+    if (!el) return false;
+    if (el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-checked') === 'true') return true;
+    const dsState = String(el.getAttribute('data-state') || '').toLowerCase();
+    if (dsState === 'on' || dsState === 'checked' || dsState === 'active') return true;
+    if (el.getAttribute('data-selected') === 'true' || el.getAttribute('data-active') === 'true') return true;
+    const cls = String(el.className || '').toLowerCase();
+    if (/(?:^|[\s_-])(active|selected|checked|is-active|enabled)(?:$|[\s_-])/.test(cls)) return true;
+    try {
+      const style = window.getComputedStyle(el);
+      const bg = String(style.backgroundColor || '').toLowerCase();
+      // DeepSeek highlights DeepThink pill with a blue tint when active
+      const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(bg);
+      if (m && Number(m[3]) > Number(m[1]) + 20 && Number(m[3]) > 150) return true;
+    } catch (_) {}
+    return false;
+  }
+
+  window.__wbConfigureModelAndEffort = async function (opts) {
+    const res = { ok: true, model_applied: false, effort_applied: false, detail: [] };
+    if (!opts || typeof opts !== 'object') return res;
+
+    const modelStr = opts.model ? String(opts.model).trim().toLowerCase() : '';
+    const effort = opts.effort ? String(opts.effort).trim().toLowerCase() : '';
+    let wantThinking =
+      typeof opts.thinking === 'boolean'
+        ? opts.thinking
+        : effort
+        ? effort !== 'none' && effort !== 'off'
+        : null;
+
+    if (wantThinking === null && modelStr) {
+      if (modelStr.includes('r1') || modelStr.includes('reasoner') || modelStr.includes('think')) {
+        wantThinking = true;
+      } else if (modelStr.includes('v3') || modelStr.includes('chat')) {
+        wantThinking = false;
+      }
+    }
+
+    if (wantThinking !== null) {
+      const btns = document.querySelectorAll('div[role="button"], button, span[role="button"]');
+      let thinkBtn = null;
+      for (const el of btns) {
+        if (!isVisible(el)) continue;
+        const lbl = (el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+        if (!lbl || lbl.length > 28) continue;
+        if (lbl.includes('深度思考') || lbl.includes('deepthink') || lbl === 'r1') {
+          thinkBtn = el;
+          break;
+        }
+      }
+      if (thinkBtn) {
+        const active = isToggleActive(thinkBtn);
+        if (active !== wantThinking) {
+          thinkBtn.click();
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        res.effort_applied = true;
+        res.model_applied = Boolean(modelStr);
+        res.thinking_enabled = wantThinking;
+        res.detail.push('deepthink=' + wantThinking);
+      } else {
+        res.detail.push('deepthink toggle not found');
+      }
+    }
+
+    res.detail = res.detail.join('; ');
+    return res;
+  };
 })();

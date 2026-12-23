@@ -139,11 +139,7 @@ pub async fn create_response(
         canonical.messages = prior_messages;
     }
 
-    let transport = state
-        .transports
-        .get(&canonical.model)
-        .or_else(|| state.transports.get(&state.default_model))
-        .cloned();
+    let transport = crate::resolve_transport_for_request(&state, &mut canonical);
     let Some(transport) = transport else {
         return (
             StatusCode::NOT_FOUND,
@@ -963,6 +959,7 @@ fn build_canonical_from_responses(
         identity,
         protocol: IngressProtocol::OpenAiResponses,
         model: req.model.clone(),
+        web_model: None,
         stream: req.stream,
         system_blocks,
         messages,
@@ -976,10 +973,15 @@ fn build_canonical_from_responses(
             top_p: req.top_p,
             stop_sequences: Vec::new(),
         },
-        reasoning: ReasoningConfig {
-            enabled: reasoning_effort.as_ref().map(|_| true),
-            effort: reasoning_effort,
-            budget_tokens: None,
+        reasoning: {
+            let norm = reasoning_effort
+                .as_deref()
+                .map(gateway_core::normalize_reasoning_effort);
+            ReasoningConfig {
+                enabled: norm.as_deref().map(|e| e != "none"),
+                effort: norm,
+                budget_tokens: None,
+            }
         },
         extensions: ProtocolExtensions {
             openai_store: req.store,

@@ -43,6 +43,10 @@ pub struct CdpTransportOptions {
     pub init_handshake_override: Option<bool>,
     /// 握手预热未输出合规 JSON 块时的最大自动纠偏次数（默认 1）
     pub handshake_max_retries: usize,
+    /// 可选：该模型映射在网页版 UI 内的默认子模型名（如 DeepSeek / Hunyuan / Qwen3-Max）
+    pub default_web_model: Option<String>,
+    /// 可选：该模型映射在网页版 UI 内的默认推理强度（none / low / medium / high / max）
+    pub default_reasoning_effort: Option<String>,
 }
 
 impl Default for CdpTransportOptions {
@@ -56,6 +60,8 @@ impl Default for CdpTransportOptions {
             prompt_template_override: None,
             init_handshake_override: None,
             handshake_max_retries: 1,
+            default_web_model: None,
+            default_reasoning_effort: None,
         }
     }
 }
@@ -83,6 +89,8 @@ struct ActiveTabState {
     seeded_msg_count: usize,
     active_session_key: Option<String>,
     handshake_done: bool,
+    applied_web_model: Option<String>,
+    applied_reasoning_effort: Option<String>,
 }
 
 /// CDP Web Transport：
@@ -224,6 +232,8 @@ impl CdpWebTransport {
             seeded_msg_count: 0,
             active_session_key: None,
             handshake_done: false,
+            applied_web_model: None,
+            applied_reasoning_effort: None,
         })
     }
 
@@ -655,11 +665,77 @@ impl ModelTransport for CdpWebTransport {
                     self.wait_new_chat_ready(&plugin, &state.session).await;
                     state.seeded_msg_count = 0;
                     state.handshake_done = false;
+                    state.applied_web_model = None;
+                    state.applied_reasoning_effort = None;
                     state.nonce = generate_128bit_hex();
                 }
             }
             if req_session_key.is_some() {
                 state.active_session_key = req_session_key.clone();
+            }
+
+            // 按需切换网页版内的模型与思考强度（带标签页级缓存，避免每轮重复点击菜单）
+            let desired_web_model = req
+                .web_model
+                .clone()
+                .or_else(|| self.options.default_web_model.clone());
+            let desired_effort = req
+                .reasoning
+                .effort
+                .clone()
+                .or_else(|| {
+                    req.reasoning.enabled.map(|b| {
+                        if b {
+                            "high".to_string()
+                        } else {
+                            "none".to_string()
+                        }
+                    })
+                })
+                .or_else(|| self.options.default_reasoning_effort.clone());
+            let desired_thinking = req.reasoning.enabled.or_else(|| {
+                desired_effort
+                    .as_deref()
+                    .map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off"))
+            });
+            let need_switch = (desired_web_model.is_some()
+                && desired_web_model != state.applied_web_model)
+                || (desired_effort.is_some()
+                    && desired_effort != state.applied_reasoning_effort);
+            if need_switch {
+                let payload = serde_json::json!({
+                    "model": desired_web_model,
+                    "effort": desired_effort,
+                    "thinking": desired_thinking,
+                });
+                let js = format!(
+                    "(async function() {{ if (typeof window.__wbConfigureModelAndEffort === 'function') {{ return await window.__wbConfigureModelAndEffort({}); }} return {{ ok: false, detail: 'not_supported' }}; }})()",
+                    serde_json::to_string(&payload).unwrap()
+                );
+                match state.session.eval_in_context(None, &js).await {
+                    Ok(v) => {
+                        info!(
+                            provider = %plugin.manifest.id,
+                            desired_model = ?desired_web_model,
+                            desired_effort = ?desired_effort,
+                            result = %v,
+                            "Applied web UI model/effort configuration"
+                        );
+                        if desired_web_model.is_some() {
+                            state.applied_web_model = desired_web_model;
+                        }
+                        if desired_effort.is_some() {
+                            state.applied_reasoning_effort = desired_effort;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            provider = %plugin.manifest.id,
+                            error = %e,
+                            "Best-effort web UI model/effort switch failed; continuing"
+                        );
+                    }
+                }
             }
 
             let prompt_opts = PromptOptions {

@@ -55,6 +55,9 @@ pub struct CanonicalRequest {
     pub identity: RequestIdentity,
     pub protocol: IngressProtocol,
     pub model: String,
+    /// 可选：在网页版 UI 内切换的目标模型名（如 DeepSeek / Hunyuan / Qwen3-Max）
+    #[serde(default)]
+    pub web_model: Option<String>,
     pub stream: bool,
 
     pub system_blocks: Vec<SystemBlock>,
@@ -392,6 +395,40 @@ pub trait ModelTransport: Send + Sync {
     ) -> Result<EventStream, TransportError>;
 }
 
+
+/// 归一化推理强度字符串（兼容 OpenAI reasoning_effort / Claude thinking / 中文习惯）
+pub fn normalize_reasoning_effort(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "false" | "0" | "disabled" | "fast" | "instant" => "none".to_string(),
+        "minimal" | "low" | "light" => "low".to_string(),
+        "med" | "medium" | "balanced" | "normal" => "medium".to_string(),
+        "high" | "deep" | "think" | "thinking" | "on" | "true" | "1" | "enabled" => "high".to_string(),
+        "xhigh" | "max" | "ultra" => "max".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 解析动态模型标识：`web/<provider>[/<web_model>][@<effort>]`
+/// 返回 `(base_model, optional_web_model, optional_normalized_effort)`
+pub fn parse_web_model_spec(raw: &str) -> (String, Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    let (model_part, effort) = match trimmed.rsplit_once('@') {
+        Some((left, right)) if !left.is_empty() && !right.trim().is_empty() => {
+            (left.trim(), Some(normalize_reasoning_effort(right)))
+        }
+        _ => (trimmed, None),
+    };
+
+    let parts: Vec<&str> = model_part.splitn(3, '/').collect();
+    if parts.len() == 3 && parts[0] == "web" && !parts[1].is_empty() && !parts[2].trim().is_empty() {
+        let base = format!("web/{}", parts[1]);
+        let web_model = Some(parts[2].trim().to_string());
+        (base, web_model, effort)
+    } else {
+        (model_part.to_string(), None, effort)
+    }
+}
+
 /// 生成 128-bit (32 hex chars) 随机标识符，用于标签防碰撞分隔符或绑定辅助 secret
 pub fn generate_128bit_hex() -> String {
     let mut buf = [0u8; 16];
@@ -426,5 +463,25 @@ mod tests {
         let n = generate_128bit_hex();
         assert_eq!(n.len(), 32);
         assert!(n.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn parses_web_model_and_effort_specs() {
+        assert_eq!(
+            parse_web_model_spec("web/yuanbao"),
+            ("web/yuanbao".into(), None, None)
+        );
+        assert_eq!(
+            parse_web_model_spec("web/deepseek@high"),
+            ("web/deepseek".into(), None, Some("high".into()))
+        );
+        assert_eq!(
+            parse_web_model_spec("web/yuanbao/deepseek@off"),
+            ("web/yuanbao".into(), Some("deepseek".into()), Some("none".into()))
+        );
+        assert_eq!(
+            parse_web_model_spec("web/qwen/qwen3-235b@max"),
+            ("web/qwen".into(), Some("qwen3-235b".into()), Some("max".into()))
+        );
     }
 }
