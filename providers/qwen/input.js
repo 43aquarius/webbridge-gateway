@@ -65,6 +65,7 @@
   }
 
   window.__wbFocusInput = function () {
+    if (typeof window.__wbEnsureQwenHook === 'function') window.__wbEnsureQwenHook();
     const el = findEditor();
     if (!el) return false;
     el.scrollIntoView({ block: 'center', behavior: 'instant' });
@@ -73,7 +74,10 @@
   };
 
   window.__wbSubmitInput = function () {
+    if (typeof window.__wbEnsureQwenHook === 'function') window.__wbEnsureQwenHook();
     const directSelectors = [
+      'button[aria-label="发送消息"]',
+      'button[aria-label="发送"]',
       'button#send-message-button',
       'button[data-testid*="send"]',
       'button[class*="send"]',
@@ -91,7 +95,7 @@
     for (const el of btns) {
       if (!isVisible(el) || el.disabled) continue;
       const label = getLabel(el).toLowerCase();
-      if (label === '发送' || label === 'send') {
+      if (label === '发送' || label === '发送消息' || label === 'send' || label === 'send message') {
         el.click();
         return true;
       }
@@ -153,43 +157,90 @@
     return false;
   };
 
+  function openRadixMenu(el) {
+    if (!el) return;
+    try {
+      el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+    } catch (_) {}
+    try {
+      el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    } catch (_) {}
+    el.click();
+  }
+
+  function findQwenModelTrigger() {
+    // 1) Top header dialog trigger on qianwen.com (e.g., "Qwen-快速", "Qwen3.8-Flash")
+    // Explicitly skip sidebar footer account buttons (e.g., "Qwen6641" near bottom of viewport).
+    const maxHeaderY = Math.min(180, (window.innerHeight || 900) * 0.25);
+    for (const el of document.querySelectorAll('[aria-haspopup="dialog"], [aria-haspopup="menu"], [aria-haspopup="listbox"]')) {
+      if (!isVisible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.y > maxHeaderY) continue;
+      const lbl = getLabel(el);
+      if (lbl && lbl.length <= 48 && /qwen|千问|qwq|通义|快速|思考|max|plus|turbo|flash|coder|vl/i.test(lbl)) {
+        return el;
+      }
+    }
+    const triggerSelectors = [
+      '[data-testid*="model"]',
+      'button[class*="model"]',
+      'div[role="button"][class*="model"]',
+    ];
+    for (const sel of triggerSelectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (!isVisible(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.y > (window.innerHeight || 900) - 120 && r.x < 280) continue;
+        const lbl = getLabel(el);
+        if (lbl && lbl.length <= 48 && /qwen|千问|qwq|通义|max|plus|turbo|flash|coder|vl/i.test(lbl)) {
+          return el;
+        }
+      }
+    }
+    return null;
+  }
+
+  async function selectQwenModelOption(trigger, matchFn) {
+    openRadixMenu(trigger);
+    await sleep(250);
+    const containers = document.querySelectorAll('[role="dialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]');
+    let matched = null;
+    for (const box of containers) {
+      if (!isVisible(box)) continue;
+      const items = box.querySelectorAll('div[class*="cursor-pointer"], [role="menuitem"], [role="option"], [role="radio"], button, li');
+      for (const item of items) {
+        if (!isVisible(item) || item === trigger) continue;
+        const lbl = getLabel(item);
+        if (!lbl || lbl.length > 140) continue;
+        // Skip account menu items
+        if (/退出登录|浅色模式|深色模式|客服中心/.test(lbl)) continue;
+        if (matchFn(lbl.toLowerCase(), lbl)) {
+          matched = item;
+          break;
+        }
+      }
+      if (matched) break;
+    }
+    if (matched) {
+      matched.click();
+      await sleep(150);
+      return getLabel(matched);
+    }
+    try {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    } catch (_) {}
+    return null;
+  }
+
   // Switch Qwen web UI model and thinking/effort strength (best-effort, idempotent).
   window.__wbConfigureModelAndEffort = async function (opts) {
     const res = { ok: true, model_applied: false, effort_applied: false, detail: [] };
     if (!opts || typeof opts !== 'object') return res;
 
-    // 1) Switch model if requested
+    // 1) Switch explicit model if requested
     if (opts.model && String(opts.model).trim()) {
       const target = String(opts.model).trim().toLowerCase();
-      const triggerSelectors = [
-        '[data-testid*="model"]',
-        'button[class*="model"]',
-        'div[role="button"][class*="model"]',
-        'button[aria-haspopup="menu"]',
-        'button[aria-haspopup="listbox"]',
-      ];
-      let trigger = null;
-      for (const sel of triggerSelectors) {
-        for (const el of document.querySelectorAll(sel)) {
-          if (!isVisible(el)) continue;
-          const lbl = getLabel(el);
-          if (lbl && lbl.length <= 48 && /qwen|千问|qwq|通义|max|plus|turbo|coder|vl/i.test(lbl)) {
-            trigger = el;
-            break;
-          }
-        }
-        if (trigger) break;
-      }
-      if (!trigger) {
-        for (const el of document.querySelectorAll('button, div[role="button"]')) {
-          if (!isVisible(el)) continue;
-          const lbl = getLabel(el);
-          if (lbl && lbl.length <= 36 && /qwen\d?|千问|qwq/i.test(lbl)) {
-            trigger = el;
-            break;
-          }
-        }
-      }
+      const trigger = findQwenModelTrigger();
       if (trigger) {
         const curLbl = getLabel(trigger).toLowerCase();
         if (curLbl.includes(target)) {
@@ -197,32 +248,12 @@
           res.current_model = getLabel(trigger);
           res.detail.push('model already matched');
         } else {
-          trigger.click();
-          await sleep(180);
-          const items = document.querySelectorAll(
-            '[role="menuitem"], [role="option"], li, button, div[role="button"]'
-          );
-          let matched = null;
-          for (const item of items) {
-            if (!isVisible(item) || item === trigger) continue;
-            const lbl = getLabel(item);
-            if (!lbl || lbl.length > 80) continue;
-            if (lbl.toLowerCase().includes(target)) {
-              matched = item;
-              break;
-            }
-          }
-          if (matched) {
-            matched.click();
-            await sleep(120);
+          const picked = await selectQwenModelOption(trigger, (low) => low.includes(target));
+          if (picked) {
             res.model_applied = true;
-            res.current_model = getLabel(matched);
-            res.detail.push('switched model to ' + res.current_model);
+            res.current_model = picked;
+            res.detail.push('switched model to ' + picked);
           } else {
-            // Close dropdown if opened
-            try {
-              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-            } catch (_) {}
             res.detail.push('model option not found: ' + opts.model);
           }
         }
@@ -241,6 +272,7 @@
         : null;
 
     if (wantThinking !== null) {
+      // Look for a dedicated Deep Thinking toggle (NOT "思考研究", which is multi-minute Deep Research on qianwen.com)
       const btns = document.querySelectorAll('button, div[role="button"], span[role="button"]');
       let thinkBtn = null;
       for (const el of btns) {
@@ -261,30 +293,40 @@
         res.effort_applied = true;
         res.thinking_enabled = wantThinking;
         res.detail.push('thinking=' + wantThinking);
-      } else {
-        res.detail.push('thinking toggle not found');
-      }
-
-      // If an explicit effort level menu is visible (low/medium/high), try to match it
-      if (wantThinking && effort && ['low', 'medium', 'high', 'max'].includes(effort)) {
-        const effortMap = {
-          low: ['低', '快速', '轻度', 'low', 'fast'],
-          medium: ['中', '均衡', '标准', 'medium', 'balanced'],
-          high: ['高', '深度', '强', 'high', 'deep'],
-          max: ['极高', '最强', '深度', '高', 'max', 'high'],
-        };
-        const keywords = effortMap[effort] || [];
-        const candidates = document.querySelectorAll('[role="menuitem"], [role="option"], [role="radio"]');
-        for (const el of candidates) {
-          if (!isVisible(el)) continue;
-          const lbl = getLabel(el).toLowerCase();
-          if (!lbl || lbl.length > 24) continue;
-          if (keywords.some((k) => lbl === k || lbl.includes(k))) {
-            el.click();
-            await sleep(80);
-            res.detail.push('selected effort=' + effort);
-            break;
+      } else if (!opts.model) {
+        // On qianwen.com where there is no separate 深度思考 toggle, map effort to the header model dialog:
+        // none/low -> Qwen-快速; medium/high/max -> reasoning-capable model (e.g. 思考 / 推理 / Qwen3.8-Flash / Qwen3 / Max)
+        const trigger = findQwenModelTrigger();
+        if (trigger) {
+          const curLbl = getLabel(trigger).toLowerCase();
+          const wantFast = !wantThinking || effort === 'low';
+          const isFastNow = curLbl.includes('快速') || curLbl.includes('turbo');
+          if (wantFast && isFastNow) {
+            res.effort_applied = true;
+            res.thinking_enabled = false;
+            res.detail.push('already fast model: ' + getLabel(trigger));
+          } else if (!wantFast && !isFastNow) {
+            res.effort_applied = true;
+            res.thinking_enabled = true;
+            res.detail.push('already reasoning model: ' + getLabel(trigger));
+          } else {
+            const picked = await selectQwenModelOption(trigger, (low) =>
+              wantFast
+                ? low.includes('快速') || low.includes('turbo')
+                : (low.includes('推理') || low.includes('思考') || low.includes('flash') || low.includes('qwen3') || low.includes('max')) &&
+                  !low.includes('qwen-快速')
+            );
+            if (picked) {
+              res.effort_applied = true;
+              res.thinking_enabled = !wantFast;
+              res.current_model = picked;
+              res.detail.push('switched effort model to ' + picked);
+            } else {
+              res.detail.push('effort model option not found');
+            }
           }
+        } else {
+          res.detail.push('thinking toggle not found');
         }
       }
     }

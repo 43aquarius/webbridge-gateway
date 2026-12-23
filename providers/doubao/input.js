@@ -63,6 +63,7 @@
   }
 
   window.__wbFocusInput = function () {
+    if (typeof window.__wbEnsureDoubaoHook === 'function') window.__wbEnsureDoubaoHook();
     const el = findEditor();
     if (!el) return false;
     el.scrollIntoView({ block: 'center', behavior: 'instant' });
@@ -71,6 +72,7 @@
   };
 
   window.__wbSubmitInput = function () {
+    if (typeof window.__wbEnsureDoubaoHook === 'function') window.__wbEnsureDoubaoHook();
     const directSelectors = [
       '#flow-end-msg-send',
       '[data-testid="chat_input_send_button"]',
@@ -159,22 +161,67 @@
     return false;
   };
 
+  function openRadixMenu(el) {
+    if (!el) return;
+    try {
+      el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+    } catch (_) {}
+    try {
+      el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    } catch (_) {}
+    el.click();
+  }
+
+  async function selectDoubaoModeMenu(trigger, keywords) {
+    openRadixMenu(trigger);
+    await sleep(250);
+    const menus = document.querySelectorAll('[role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]');
+    let matched = null;
+    for (const menu of menus) {
+      if (!isVisible(menu)) continue;
+      const items = menu.querySelectorAll('[role="menuitem"], [role="option"], [role="radio"], button, div[role="button"], li, div');
+      for (const item of items) {
+        if (!isVisible(item) || item === trigger) continue;
+        // Prefer leaf/small clickable items rather than the entire menu wrapper
+        if (item.children && item.children.length > 4) continue;
+        const lbl = getLabel(item).toLowerCase();
+        if (!lbl || lbl.length > 48) continue;
+        if (keywords.some((k) => lbl === k || lbl.startsWith(k))) {
+          matched = item;
+          break;
+        }
+      }
+      if (matched) break;
+    }
+    if (matched) {
+      matched.click();
+      await sleep(150);
+      return getLabel(matched);
+    }
+    try {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    } catch (_) {}
+    return null;
+  }
+
   // Switch Doubao web UI model and thinking/effort mode (best-effort, idempotent).
   window.__wbConfigureModelAndEffort = async function (opts) {
     const res = { ok: true, model_applied: false, effort_applied: false, detail: [] };
     if (!opts || typeof opts !== 'object') return res;
 
-    // 1) Switch model if requested
+    // 1) Switch explicit model if requested
+    const actionModelBtn = document.querySelector('[data-testid="chat_input_action_model"]');
     if (opts.model && String(opts.model).trim()) {
       const target = String(opts.model).trim().toLowerCase();
-      const btns = document.querySelectorAll('button, div[role="button"]');
-      let trigger = null;
-      for (const el of btns) {
-        if (!isVisible(el)) continue;
-        const lbl = getLabel(el);
-        if (lbl && lbl.length <= 32 && /豆包|doubao|deepseek|超能|专家|seed/i.test(lbl)) {
-          trigger = el;
-          break;
+      let trigger = isVisible(actionModelBtn) ? actionModelBtn : null;
+      if (!trigger) {
+        for (const el of document.querySelectorAll('button, div[role="button"]')) {
+          if (!isVisible(el)) continue;
+          const lbl = getLabel(el);
+          if (lbl && lbl.length <= 32 && /豆包|doubao|deepseek|超能|专家|seed/i.test(lbl)) {
+            trigger = el;
+            break;
+          }
         }
       }
       if (trigger) {
@@ -184,29 +231,12 @@
           res.current_model = getLabel(trigger);
           res.detail.push('model already matched');
         } else {
-          trigger.click();
-          await sleep(180);
-          const items = document.querySelectorAll('[role="menuitem"], [role="option"], li, button, div[role="button"]');
-          let matched = null;
-          for (const item of items) {
-            if (!isVisible(item) || item === trigger) continue;
-            const lbl = getLabel(item);
-            if (!lbl || lbl.length > 64) continue;
-            if (lbl.toLowerCase().includes(target)) {
-              matched = item;
-              break;
-            }
-          }
-          if (matched) {
-            matched.click();
-            await sleep(120);
+          const picked = await selectDoubaoModeMenu(trigger, [target]);
+          if (picked) {
             res.model_applied = true;
-            res.current_model = getLabel(matched);
-            res.detail.push('switched model to ' + res.current_model);
+            res.current_model = picked;
+            res.detail.push('switched model to ' + picked);
           } else {
-            try {
-              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-            } catch (_) {}
             res.detail.push('model option not found: ' + opts.model);
           }
         }
@@ -215,7 +245,7 @@
       }
     }
 
-    // 2) Switch thinking / reasoning effort (supports both 深度思考 toggle and 极速/思考/专家 mode pills)
+    // 2) Switch thinking / reasoning effort
     const effort = opts.effort ? String(opts.effort).trim().toLowerCase() : '';
     const wantThinking =
       typeof opts.thinking === 'boolean'
@@ -225,52 +255,55 @@
         : null;
 
     if (wantThinking !== null) {
-      const btns = document.querySelectorAll('button, div[role="button"], span[role="button"]');
-      let thinkBtn = null;
-      for (const el of btns) {
-        if (!isVisible(el)) continue;
-        const lbl = getLabel(el).toLowerCase();
-        if (!lbl || lbl.length > 24) continue;
-        if (lbl.includes('深度思考') || lbl === '思考' || lbl === 'deep think' || lbl === 'thinking') {
-          thinkBtn = el;
-          break;
-        }
-      }
-      if (thinkBtn) {
-        const active = isToggleActive(thinkBtn);
-        if (active !== wantThinking) {
-          thinkBtn.click();
-          await sleep(120);
-        }
-        res.effort_applied = true;
-        res.thinking_enabled = wantThinking;
-        res.detail.push('thinking=' + wantThinking);
-      }
-
-      // If Doubao displays mode pills (极速/快速 vs 思考/均衡 vs 专家/深度思考)
-      if (effort) {
+      // Primary: Doubao's `[data-testid="chat_input_action_model"]` menu ("快速" vs "专家" / "思考")
+      if (isVisible(actionModelBtn)) {
+        const curLbl = getLabel(actionModelBtn).toLowerCase();
         const modeMap = {
-          none: ['极速', '快速', '关闭'],
-          low: ['快速', '轻度', '极速'],
-          medium: ['思考', '均衡', '标准'],
-          high: ['深度思考', '深度', '专家'],
-          max: ['专家', '深度思考', '超能'],
+          none: ['快速', '极速'],
+          low: ['快速', '极速'],
+          medium: ['思考', '均衡', '专家'],
+          high: ['专家', '深度思考', '深度', '思考'],
+          max: ['专家', '超能', '深度思考'],
         };
-        const keywords = modeMap[effort] || [];
-        const items = document.querySelectorAll('[role="menuitem"], [role="option"], [role="radio"], button, div[role="button"]');
-        for (const el of items) {
-          if (!isVisible(el) || el === thinkBtn) continue;
-          const lbl = getLabel(el).toLowerCase();
-          if (!lbl || lbl.length > 16) continue;
-          if (keywords.some((k) => lbl === k)) {
-            if (!isToggleActive(el)) {
-              el.click();
-              await sleep(100);
-            }
+        const keywords = modeMap[effort] || (wantThinking ? ['专家', '深度思考', '思考'] : ['快速', '极速']);
+        if (keywords.some((k) => curLbl === k || curLbl.includes(k))) {
+          res.effort_applied = true;
+          res.thinking_enabled = wantThinking;
+          res.detail.push('mode already matched: ' + getLabel(actionModelBtn));
+        } else {
+          const picked = await selectDoubaoModeMenu(actionModelBtn, keywords);
+          if (picked) {
             res.effort_applied = true;
-            res.detail.push('selected mode=' + lbl);
+            res.thinking_enabled = wantThinking;
+            res.detail.push('switched mode to ' + picked);
+          } else {
+            res.detail.push('mode menu option not found for ' + (effort || wantThinking));
+          }
+        }
+      } else {
+        // Fallback: legacy 深度思考 toggle button
+        const btns = document.querySelectorAll('button, div[role="button"], span[role="button"]');
+        let thinkBtn = null;
+        for (const el of btns) {
+          if (!isVisible(el)) continue;
+          const lbl = getLabel(el).toLowerCase();
+          if (!lbl || lbl.length > 24) continue;
+          if (lbl.includes('深度思考') || lbl === '思考' || lbl === 'deep think' || lbl === 'thinking') {
+            thinkBtn = el;
             break;
           }
+        }
+        if (thinkBtn) {
+          const active = isToggleActive(thinkBtn);
+          if (active !== wantThinking) {
+            thinkBtn.click();
+            await sleep(120);
+          }
+          res.effort_applied = true;
+          res.thinking_enabled = wantThinking;
+          res.detail.push('thinking=' + wantThinking);
+        } else {
+          res.detail.push('thinking toggle not found');
         }
       }
     }

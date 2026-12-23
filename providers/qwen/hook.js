@@ -1,8 +1,12 @@
 // Execution Context: MAIN world (page JavaScript context).
 // Responsibilities: intercept window.fetch & XMLHttpRequest SSE streams for Qwen Web
-// (both qianwen.com / tongyi.aliyun.com `/dialog/conversation` and chat.qwen.ai `/api/v2/chat/completions`).
+// (chat2.qianwen.com `/api/v2/chat`, qianwen.com / tongyi.aliyun.com `/dialog/conversation`,
+// and chat.qwen.ai `/api/v2/chat/completions`).
 (function () {
-  if (typeof window !== 'undefined' && window.__wbQwenHookInstalled) return;
+  if (typeof window !== 'undefined' && typeof window.__wbEnsureQwenHook === 'function') {
+    window.__wbEnsureQwenHook();
+    return;
+  }
   if (typeof window !== 'undefined') window.__wbQwenHookInstalled = true;
 
   function isQwenChatUrl(url) {
@@ -10,6 +14,7 @@
     const raw = String(url);
     return (
       /\/api\/(?:v\d+\/)?chat\/completions\b/i.test(raw) ||
+      /\/api\/v\d+\/chat(?:\?|$)/i.test(raw) ||
       /\/dialog\/conversation\b/i.test(raw) ||
       /\/api\/v\d+\/dialog\/conversation\b/i.test(raw)
     );
@@ -21,10 +26,11 @@
         (typeof window !== 'undefined' && window.__WB_DEBUG_SSE__)
     );
     let lineBuf = '';
+    let currentEvent = '';
     let doneEmitted = false;
     let errored = false;
-    // Track cumulative lengths for qianwen.com/tongyi `contents[]` payloads
-    const sentLengths = Object.create(null);
+    // Track cumulative text per message/stream key to handle both cumulative and summary frames
+    const sentText = Object.create(null);
 
     function emitDoneOnce() {
       if (doneEmitted) return;
@@ -40,16 +46,38 @@
 
     function emitCumulative(key, kind, fullText) {
       if (typeof fullText !== 'string' || !fullText) return;
-      const prev = sentLengths[key] || 0;
-      if (fullText.length > prev) {
-        const delta = fullText.slice(prev);
-        sentLengths[key] = fullText.length;
-        if (delta) emit(kind, delta);
+      const prev = sentText[key] || '';
+      if (!prev) {
+        sentText[key] = fullText;
+        emit(kind, fullText);
+        return;
       }
+      if (fullText === prev) return;
+      if (fullText.startsWith(prev)) {
+        const delta = fullText.slice(prev.length);
+        sentText[key] = fullText;
+        if (delta) emit(kind, delta);
+        return;
+      }
+      if (prev.startsWith(fullText)) return;
+      // Fallback: if server switches to non-prefixed incremental chunk, append and emit
+      sentText[key] = prev + fullText;
+      emit(kind, fullText);
     }
 
     function processLine(line) {
       const trimmed = line.replace(/\r$/, '');
+      if (!trimmed) {
+        if (currentEvent === 'complete' || currentEvent === 'done') {
+          emitDoneOnce();
+        }
+        currentEvent = '';
+        return;
+      }
+      if (trimmed.startsWith('event:')) {
+        currentEvent = trimmed.slice(6).trim().toLowerCase();
+        return;
+      }
       if (!trimmed.startsWith('data:')) return;
       const raw = trimmed.slice(5).trim();
       if (!raw) return;
@@ -73,6 +101,52 @@
       }
       if (obj.success === false && (obj.errorMsg || obj.errorCode || obj.message)) {
         emitErrorOnce(obj.errorMsg || obj.message || String(obj.errorCode));
+        return;
+      }
+      if (typeof obj.error_code === 'number' && obj.error_code !== 0) {
+        emitErrorOnce(obj.error_msg || 'Qwen error_code=' + obj.error_code);
+        return;
+      }
+
+      // 0) chat2.qianwen.com `/api/v2/chat` format: `data.messages[]` + `data.extra_info`
+      if (obj.data && typeof obj.data === 'object' && Array.isArray(obj.data.messages)) {
+        const msgs = obj.data.messages;
+        for (let i = 0; i < msgs.length; i++) {
+          const m = msgs[i];
+          if (!m || typeof m !== 'object') continue;
+          const mt = String(m.mime_type || '').toLowerCase();
+          // Skip non-text control/UI frames
+          if (
+            mt.startsWith('signal/') ||
+            mt.startsWith('bar/') ||
+            mt.startsWith('paas/') ||
+            mt.startsWith('suggest/')
+          ) {
+            continue;
+          }
+          const content = typeof m.content === 'string' ? m.content : '';
+          if (!content) continue;
+          const metaType = String((m.meta_data && m.meta_data.type) || '').toLowerCase();
+          const isThink =
+            mt.includes('think') ||
+            mt.includes('reason') ||
+            mt.includes('cot') ||
+            metaType === 'cot' ||
+            metaType === 'think' ||
+            metaType === 'reasoning';
+          // In chat2.qianwen.com `/api/v2/chat`, `content` is cumulative across frames for each message.
+          const msgKey = m.id || m.message_id || m.mime_type || '';
+          const key = 'v2_' + String(msgKey) + '_' + (isThink ? 'think' : 'text');
+          emitCumulative(key, isThink ? 'thinking' : 'text', content);
+        }
+        const extra = obj.data.extra_info;
+        if (
+          extra &&
+          typeof extra === 'object' &&
+          (extra.sse_end === '1' || extra.sse_end === 1 || String(extra.status || '').toLowerCase() === 'completed')
+        ) {
+          emitDoneOnce();
+        }
         return;
       }
 
@@ -212,105 +286,121 @@
     };
   }
 
-  // 1) Intercept window.fetch
-  const origFetch = window.fetch;
-  if (typeof origFetch === 'function') {
-    window.fetch = async function (input, init) {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
-      const method = (init && init.method) || (input && input.method) || 'GET';
-      const res = await origFetch.apply(this, arguments);
+  function installFetchAndXhr() {
+    // 1) Intercept window.fetch (re-wraps if a page SDK or browser extension overwrote window.fetch)
+    const curFetch = window.fetch;
+    if (typeof curFetch === 'function' && !curFetch.__wbQwenWrapped) {
+      const origFetch = curFetch;
+      const wrappedFetch = async function (input, init) {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        const method = (init && init.method) || (input && input.method) || 'GET';
+        const res = await origFetch.apply(this, arguments);
 
-      if (isTargetRequest(method, url)) {
-        const emit = makeEmitter();
-        if (res.status === 429) {
-          emit('rate_limited', '', 'HTTP 429 from Qwen chat');
-          return res;
-        }
-        if (!res.ok || !res.body) {
-          emit('error', '', 'HTTP ' + res.status + ' from Qwen chat');
-          return res;
-        }
-        const clone = res.clone();
-        const parser = createQwenStreamParser(emit);
-        (async () => {
-          try {
-            const reader = clone.body.getReader();
-            const dec = new TextDecoder();
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              parser.pushChunk(dec.decode(value, { stream: true }));
-            }
-            parser.pushChunk(dec.decode());
-            parser.finish();
-          } catch (err) {
-            if (!parser.isDoneEmitted() && !parser.isErrored()) {
-              emit('error', '', String(err));
-            }
+        if (isTargetRequest(method, url)) {
+          const emit = makeEmitter();
+          if (res.status === 429) {
+            emit('rate_limited', '', 'HTTP 429 from Qwen chat');
+            return res;
           }
-        })();
-      }
-      return res;
-    };
-  }
-
-  // 2) Intercept XMLHttpRequest
-  const origOpen = XMLHttpRequest.prototype.open;
-  const origSend = XMLHttpRequest.prototype.send;
-
-  XMLHttpRequest.prototype.open = function (method, url) {
-    this.__wbMethod = method;
-    this.__wbUrl = url;
-    return origOpen.apply(this, arguments);
-  };
-
-  XMLHttpRequest.prototype.send = function () {
-    if (isTargetRequest(this.__wbMethod, this.__wbUrl)) {
-      const xhr = this;
-      const emit = makeEmitter();
-      const parser = createQwenStreamParser(emit);
-      let lastOffset = 0;
-
-      const drain = () => {
-        try {
-          const text = typeof xhr.responseText === 'string' ? xhr.responseText : '';
-          if (text.length > lastOffset) {
-            const delta = text.slice(lastOffset);
-            lastOffset = text.length;
-            parser.pushChunk(delta);
+          if (!res.ok || !res.body) {
+            emit('error', '', 'HTTP ' + res.status + ' from Qwen chat');
+            return res;
           }
-        } catch (_) {}
+          const clone = res.clone();
+          const parser = createQwenStreamParser(emit);
+          (async () => {
+            try {
+              const reader = clone.body.getReader();
+              const dec = new TextDecoder();
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                parser.pushChunk(dec.decode(value, { stream: true }));
+              }
+              parser.pushChunk(dec.decode());
+              parser.finish();
+            } catch (err) {
+              if (!parser.isDoneEmitted() && !parser.isErrored()) {
+                emit('error', '', String(err));
+              }
+            }
+          })();
+        }
+        return res;
+      };
+      wrappedFetch.__wbQwenWrapped = true;
+      window.fetch = wrappedFetch;
+    }
+
+    // 2) Intercept XMLHttpRequest
+    if (
+      typeof XMLHttpRequest !== 'undefined' &&
+      XMLHttpRequest.prototype &&
+      !XMLHttpRequest.prototype.send.__wbQwenWrapped
+    ) {
+      const origOpen = XMLHttpRequest.prototype.open;
+      const origSend = XMLHttpRequest.prototype.send;
+
+      XMLHttpRequest.prototype.open = function (method, url) {
+        this.__wbMethod = method;
+        this.__wbUrl = url;
+        return origOpen.apply(this, arguments);
       };
 
-      xhr.addEventListener('progress', drain);
-      xhr.addEventListener('readystatechange', () => {
-        if (xhr.readyState === 3) {
-          drain();
-        } else if (xhr.readyState === 4) {
-          drain();
-          if (parser.isErrored() || parser.isDoneEmitted()) return;
-          if (xhr.status === 429) {
-            emit('rate_limited', '', 'HTTP 429 from Qwen XHR');
-          } else if (xhr.status >= 400) {
-            emit('error', '', 'HTTP ' + xhr.status + ' from Qwen XHR');
-          } else if (xhr.status === 0) {
-            emit('error', '', 'Qwen XHR connection closed unexpectedly');
-          } else {
-            parser.finish();
-          }
+      const wrappedSend = function () {
+        if (isTargetRequest(this.__wbMethod, this.__wbUrl)) {
+          const xhr = this;
+          const emit = makeEmitter();
+          const parser = createQwenStreamParser(emit);
+          let lastOffset = 0;
+
+          const drain = () => {
+            try {
+              const text = typeof xhr.responseText === 'string' ? xhr.responseText : '';
+              if (text.length > lastOffset) {
+                const delta = text.slice(lastOffset);
+                lastOffset = text.length;
+                parser.pushChunk(delta);
+              }
+            } catch (_) {}
+          };
+
+          xhr.addEventListener('progress', drain);
+          xhr.addEventListener('readystatechange', () => {
+            if (xhr.readyState === 3) {
+              drain();
+            } else if (xhr.readyState === 4) {
+              drain();
+              if (parser.isErrored() || parser.isDoneEmitted()) return;
+              if (xhr.status === 429) {
+                emit('rate_limited', '', 'HTTP 429 from Qwen XHR');
+              } else if (xhr.status >= 400) {
+                emit('error', '', 'HTTP ' + xhr.status + ' from Qwen XHR');
+              } else if (xhr.status === 0) {
+                emit('error', '', 'Qwen XHR connection closed unexpectedly');
+              } else {
+                parser.finish();
+              }
+            }
+          });
+          xhr.addEventListener('error', () => {
+            if (!parser.isErrored() && !parser.isDoneEmitted()) {
+              emit('error', '', 'Qwen XHR network error');
+            }
+          });
+          xhr.addEventListener('abort', () => {
+            if (!parser.isErrored() && !parser.isDoneEmitted()) {
+              emit('error', '', 'Qwen XHR aborted');
+            }
+          });
         }
-      });
-      xhr.addEventListener('error', () => {
-        if (!parser.isErrored() && !parser.isDoneEmitted()) {
-          emit('error', '', 'Qwen XHR network error');
-        }
-      });
-      xhr.addEventListener('abort', () => {
-        if (!parser.isErrored() && !parser.isDoneEmitted()) {
-          emit('error', '', 'Qwen XHR aborted');
-        }
-      });
+        return origSend.apply(this, arguments);
+      };
+      wrappedSend.__wbQwenWrapped = true;
+      XMLHttpRequest.prototype.send = wrappedSend;
     }
-    return origSend.apply(this, arguments);
-  };
+  }
+
+  window.__wbEnsureQwenHook = installFetchAndXhr;
+  installFetchAndXhr();
 })();
