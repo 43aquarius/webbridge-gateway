@@ -76,6 +76,14 @@ struct BridgeEnvelope {
     text: String,
     #[serde(default)]
     error: String,
+    #[serde(default)]
+    retry_after_secs: Option<u64>,
+    #[serde(default)]
+    accumulated_tokens: Option<u64>,
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
 }
 
 struct ActiveTabState {
@@ -91,6 +99,7 @@ struct ActiveTabState {
     handshake_done: bool,
     applied_web_model: Option<String>,
     applied_reasoning_effort: Option<String>,
+    last_accumulated_tokens: u64,
 }
 
 /// CDP Web Transport：
@@ -187,6 +196,8 @@ impl CdpWebTransport {
             .wait_document_ready(Some(&plugin.manifest.home_url), Duration::from_secs(10))
             .await?;
 
+        let _ = session.apply_ua_client_hints_override().await;
+
         let (root_frame_id, isolated_ctx_id) = session
             .setup_main_frame_isolated_binding(BINDING_NAME, ISOLATED_WORLD_NAME)
             .await?;
@@ -234,6 +245,7 @@ impl CdpWebTransport {
             handshake_done: false,
             applied_web_model: None,
             applied_reasoning_effort: None,
+            last_accumulated_tokens: 0,
         })
     }
 
@@ -450,14 +462,27 @@ fn build_isolated_relay_js(channel_event: &str, tab_secret: &str) -> String {
     try {{
       const d = e && e.detail ? e.detail : null;
       if (!d || typeof emit !== 'function') return;
-      emit(JSON.stringify({{
+      const payload = {{
         secret,
         turn_id: String(d.turn_id || ''),
         seq: Number(d.seq || 0),
         kind: String(d.kind || ''),
         text: String(d.text || ''),
         error: String(d.error || '')
-      }}));
+      }};
+      if (typeof d.retry_after_secs === 'number' && isFinite(d.retry_after_secs) && d.retry_after_secs > 0) {{
+        payload.retry_after_secs = Math.floor(d.retry_after_secs);
+      }}
+      if (typeof d.accumulated_tokens === 'number' && isFinite(d.accumulated_tokens) && d.accumulated_tokens >= 0) {{
+        payload.accumulated_tokens = Math.floor(d.accumulated_tokens);
+      }}
+      if (typeof d.input_tokens === 'number' && isFinite(d.input_tokens) && d.input_tokens >= 0) {{
+        payload.input_tokens = Math.floor(d.input_tokens);
+      }}
+      if (typeof d.output_tokens === 'number' && isFinite(d.output_tokens) && d.output_tokens >= 0) {{
+        payload.output_tokens = Math.floor(d.output_tokens);
+      }}
+      emit(JSON.stringify(payload));
     }} catch (_) {{}}
   }});
 }})();"#
@@ -485,7 +510,7 @@ impl CdpWebTransport {
         let _ = session.bring_to_front().await;
 
         let prep_js = format!(
-            "window.__WB_ACTIVE_TURN_ID__ = {}; (window.__wbFocusInput ? window.__wbFocusInput() : true);",
+            "window.__WB_ACTIVE_TURN_ID__ = {}; (function(){{ const ok = window.__wbFocusInput ? Boolean(window.__wbFocusInput()) : true; if (ok && typeof window.__wbClearInput === 'function') {{ try {{ window.__wbClearInput(); }} catch(_) {{}} }} return ok; }})();",
             serde_json::to_string(turn_id).unwrap()
         );
         let focused = match session.eval_in_context(None, &prep_js).await {
@@ -583,9 +608,12 @@ impl CdpWebTransport {
                 "done" => {
                     return Ok(collected);
                 }
+                "stopped" => {
+                    return Err(TransportError::Cancelled);
+                }
                 "rate_limited" => {
                     return Err(TransportError::RateLimited {
-                        retry_after_secs: Some(30),
+                        retry_after_secs: env.retry_after_secs.or(Some(60)),
                         message: env.error,
                     });
                 }
@@ -667,6 +695,7 @@ impl ModelTransport for CdpWebTransport {
                     state.handshake_done = false;
                     state.applied_web_model = None;
                     state.applied_reasoning_effort = None;
+                    state.last_accumulated_tokens = 0;
                     state.nonce = generate_128bit_hex();
                 }
             }
@@ -939,7 +968,7 @@ impl ModelTransport for CdpWebTransport {
                     let _ = session.bring_to_front().await;
 
                     let prep_chunk_js = format!(
-                        "window.__WB_ACTIVE_TURN_ID__ = {}; (window.__wbFocusInput ? window.__wbFocusInput() : true);",
+                        "window.__WB_ACTIVE_TURN_ID__ = {}; (function(){{ const ok = window.__wbFocusInput ? Boolean(window.__wbFocusInput()) : true; if (ok && typeof window.__wbClearInput === 'function') {{ try {{ window.__wbClearInput(); }} catch(_) {{}} }} return ok; }})();",
                         serde_json::to_string(&chunk_turn_id).unwrap()
                     );
                     let focused = match session.eval_in_context(None, &prep_chunk_js).await {
@@ -1135,7 +1164,7 @@ impl ModelTransport for CdpWebTransport {
         let _ = session.bring_to_front().await;
 
         let prep_js = format!(
-            "window.__WB_ACTIVE_TURN_ID__ = {}; (window.__wbFocusInput ? window.__wbFocusInput() : true);",
+            "window.__WB_ACTIVE_TURN_ID__ = {}; (function(){{ const ok = window.__wbFocusInput ? Boolean(window.__wbFocusInput()) : true; if (ok && typeof window.__wbClearInput === 'function') {{ try {{ window.__wbClearInput(); }} catch(_) {{}} }} return ok; }})();",
             serde_json::to_string(&turn_id).unwrap()
         );
         let focused = match session.eval_in_context(None, &prep_js).await {
@@ -1172,6 +1201,12 @@ impl ModelTransport for CdpWebTransport {
 
         self.ensure_submitted_fallback(&plugin, &session).await;
 
+        let prev_accumulated_tokens = tab_lock
+            .lock()
+            .await
+            .as_ref()
+            .map(|st| st.last_accumulated_tokens)
+            .unwrap_or(0);
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, TransportError>>(128);
         let msg_count_after = req.messages.len() + 1;
         let tab_lock_bg = Arc::clone(&tab_lock);
@@ -1182,6 +1217,9 @@ impl ModelTransport for CdpWebTransport {
             let mut expected_seq: u64 = 1;
             let mut finished = false;
             let mut ttft_ms: Option<u64> = None;
+            let mut reported_accumulated_tokens: Option<u64> = None;
+            let mut reported_input_tokens: Option<u64> = None;
+            let mut reported_output_tokens: Option<u64> = None;
             let idle_timer = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
             tokio::pin!(idle_timer);
 
@@ -1294,6 +1332,28 @@ impl ModelTransport for CdpWebTransport {
                                     }
                                 }
                             }
+                            "usage" => {
+                                if let Some(acc) = env.accumulated_tokens {
+                                    reported_accumulated_tokens = Some(acc);
+                                }
+                                if let Some(inp) = env.input_tokens {
+                                    reported_input_tokens = Some(inp);
+                                }
+                                if let Some(out) = env.output_tokens {
+                                    reported_output_tokens = Some(out);
+                                }
+                            }
+                            "stopped" => {
+                                if let Ok(tail) = parser.finish() {
+                                    for oe in tail {
+                                        let _ = tx.send(Ok(oe)).await;
+                                    }
+                                }
+                                let _ = tx.send(Ok(StreamEvent::Done {
+                                    stop_reason: StopReason::Cancelled,
+                                })).await;
+                                break;
+                            }
                             "done" => {
                                 match parser.finish() {
                                     Ok(tail) => {
@@ -1305,11 +1365,30 @@ impl ModelTransport for CdpWebTransport {
                                         } else {
                                             StopReason::EndTurn
                                         };
-                                        let _ = tx.send(Ok(StreamEvent::Usage {
-                                            input_tokens: (prompt_text.len() / 4) as u64,
-                                            output_tokens: 0,
-                                            accuracy: TokenAccuracy::LocalApproximate,
-                                        })).await;
+                                        let approx_in = (prompt_text.len() / 4) as u64;
+                                        let usage_ev = if reported_input_tokens.is_some() || reported_output_tokens.is_some() {
+                                            StreamEvent::Usage {
+                                                input_tokens: reported_input_tokens.unwrap_or(approx_in),
+                                                output_tokens: reported_output_tokens.unwrap_or(0),
+                                                accuracy: TokenAccuracy::RuntimeReported,
+                                            }
+                                        } else if let Some(acc) = reported_accumulated_tokens {
+                                            let turn_delta = acc.saturating_sub(prev_accumulated_tokens);
+                                            let in_tok = approx_in.min(turn_delta);
+                                            let out_tok = turn_delta.saturating_sub(in_tok);
+                                            StreamEvent::Usage {
+                                                input_tokens: in_tok,
+                                                output_tokens: out_tok,
+                                                accuracy: TokenAccuracy::RuntimeReported,
+                                            }
+                                        } else {
+                                            StreamEvent::Usage {
+                                                input_tokens: approx_in,
+                                                output_tokens: 0,
+                                                accuracy: TokenAccuracy::LocalApproximate,
+                                            }
+                                        };
+                                        let _ = tx.send(Ok(usage_ev)).await;
                                         let _ = tx.send(Ok(StreamEvent::Done { stop_reason })).await;
                                         finished = true;
                                     }
@@ -1321,7 +1400,7 @@ impl ModelTransport for CdpWebTransport {
                             }
                             "rate_limited" => {
                                 let _ = tx.send(Err(TransportError::RateLimited {
-                                    retry_after_secs: Some(30),
+                                    retry_after_secs: env.retry_after_secs.or(Some(60)),
                                     message: env.error,
                                 })).await;
                                 break;
@@ -1359,6 +1438,9 @@ impl ModelTransport for CdpWebTransport {
             if finished {
                 if let Some(st) = tab_lock_bg.lock().await.as_mut() {
                     st.seeded_msg_count = msg_count_after;
+                    if let Some(acc) = reported_accumulated_tokens {
+                        st.last_accumulated_tokens = acc;
+                    }
                 }
             }
         });

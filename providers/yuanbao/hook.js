@@ -2,6 +2,10 @@
 // Responsibilities: intercept window.fetch & XMLHttpRequest SSE streams, parse Yuanbao frames,
 // and expose MAIN-world DOM helpers (__wbEnsureFileInputMounted) that require native prototype access.
 (function () {
+  const RATE_LIMIT_RE = /过于频繁|频率过快|稍后再发|稍后再试|请稍后重试|too frequently|rate limit|too many requests|too fast|usage cap|usage limit/i;
+  function isRateLimitText(msg) {
+    return Boolean(msg && RATE_LIMIT_RE.test(String(msg)));
+  }
   if (typeof window !== 'undefined' && window.__wbYuanbaoHookInstalled) return;
   if (typeof window !== 'undefined') window.__wbYuanbaoHookInstalled = true;
 
@@ -320,9 +324,16 @@
           return res;
         }
         if (!res.ok || !res.body) {
-          emit('error', '', 'HTTP ' + res.status + ' from Yuanbao chat');
-          return res;
-        }
+            try {
+              const errBody = await res.clone().text();
+              if (isRateLimitText(errBody)) {
+                emit('rate_limited', '', 'HTTP ' + res.status + ': ' + errBody.slice(0, 200));
+                return res;
+              }
+            } catch (_) {}
+            emit('error', '', 'HTTP ' + res.status + ' from Yuanbao chat');
+            return res;
+          }
         const clone = res.clone();
         const parser = createYuanbaoStreamParser(emit);
         (async () => {
@@ -386,7 +397,12 @@
           if (xhr.status === 429) {
             emit('rate_limited', '', 'HTTP 429 from Yuanbao XHR');
           } else if (xhr.status >= 400) {
-            emit('error', '', 'HTTP ' + xhr.status + ' from Yuanbao XHR');
+                const errBody = typeof xhr.responseText === 'string' ? xhr.responseText : '';
+                if (isRateLimitText(errBody)) {
+                  emit('rate_limited', '', 'HTTP ' + xhr.status + ': ' + errBody.slice(0, 200));
+                } else {
+                  emit('error', '', 'HTTP ' + xhr.status + ' from Yuanbao XHR');
+                }
           } else if (xhr.status === 0) {
             emit('error', '', 'Yuanbao XHR connection closed unexpectedly');
           } else {

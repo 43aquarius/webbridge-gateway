@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "id": "chatgpt",
+  "name": "ChatGPT Web",
+  "tier": "tier1_dedicated",
+  "home_url": "https://chatgpt.com/",
+  "url_patterns": [
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*"
+  ],
+  "allow_tool_calling": true,
+  "allow_iframes": false,
+  "attach_workers": false,
+  "capabilities": {
+    "supports_attachments": true,
+    "max_attachments_per_turn": 10,
+    "max_inline_chars": 4000,
+    "max_turn_inline_chars": 32000,
+    "supports_thinking_stream": true,
+    "preferred_input_mode": "cdp_insert_text",
+    "file_input_selector": "input[type=\"file\"]",
+    "send_button_selector": "button[data-testid=\"send-button\"]",
+    "attachment_ready_timeout_secs": 25,
+    "new_chat_ready_timeout_ms": 3500,
+    "delivery_mode": "chunked",
+    "max_chunks_per_turn": 12,
+    "prompt_profile": "standard",
+    "init_handshake": true
+  }
+}

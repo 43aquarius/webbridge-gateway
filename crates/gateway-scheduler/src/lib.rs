@@ -21,6 +21,12 @@ pub struct SchedulerConfig {
     pub circuit_breaker_failures: u32,
     #[serde(default = "default_cb_base_cooldown_secs")]
     pub circuit_breaker_base_cooldown_secs: u64,
+    /// 触发限流（429 / 频率过快）时的默认冷却基线秒数（默认 60s）
+    #[serde(default = "default_rate_limit_cooldown_secs")]
+    pub rate_limit_cooldown_secs: u64,
+    /// 瞬态网络/流中断熔断时的短冷却基线秒数（默认 5s，指数退避）
+    #[serde(default = "default_transient_backoff_base_secs")]
+    pub transient_backoff_base_secs: u64,
 }
 
 fn default_global_concurrent() -> usize {
@@ -41,6 +47,12 @@ fn default_cb_failures() -> u32 {
 fn default_cb_base_cooldown_secs() -> u64 {
     30
 }
+fn default_rate_limit_cooldown_secs() -> u64 {
+    60
+}
+fn default_transient_backoff_base_secs() -> u64 {
+    5
+}
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
@@ -51,6 +63,8 @@ impl Default for SchedulerConfig {
             default_jitter_ms: default_jitter_ms(),
             circuit_breaker_failures: default_cb_failures(),
             circuit_breaker_base_cooldown_secs: default_cb_base_cooldown_secs(),
+            rate_limit_cooldown_secs: default_rate_limit_cooldown_secs(),
+            transient_backoff_base_secs: default_transient_backoff_base_secs(),
         }
     }
 }
@@ -100,6 +114,7 @@ impl ProviderSlot {
 }
 
 /// 调度租约：释放时自动归还全局与单站点并发信号量
+#[derive(Debug)]
 pub struct SchedulePermit {
     _global: OwnedSemaphorePermit,
     _provider: OwnedSemaphorePermit,
@@ -108,7 +123,7 @@ pub struct SchedulePermit {
 /// 稳态调度器（v1.2.1 第 8 节）：
 /// - 全局与单 Provider 信号量限流
 /// - 轮间冷却 + 适度随机抖动
-/// - 三态熔断器（Closed / Open / HalfOpen + 指数退避 / Retry-After）
+/// - 三态熔断器（Closed / Open / HalfOpen + 限流与瞬态故障差异化退避 / Retry-After）
 /// - Human-in-the-Loop 人工接管暂停与恢复（绝不做任何自动绕过）
 pub struct StabilityScheduler {
     config: SchedulerConfig,
@@ -244,7 +259,7 @@ impl StabilityScheduler {
             } => {
                 slot.trip_count = slot.trip_count.saturating_add(1);
                 let cooldown = retry_after_secs
-                    .unwrap_or_else(|| self.backoff_secs(slot.trip_count));
+                    .unwrap_or_else(|| self.rate_limit_backoff_secs(slot.trip_count));
                 slot.circuit = CircuitState::Open;
                 slot.open_until = Some(Instant::now() + Duration::from_secs(cooldown));
                 warn!(
@@ -263,14 +278,14 @@ impl StabilityScheduler {
                     || slot.consecutive_failures >= self.config.circuit_breaker_failures.max(1)
                 {
                     slot.trip_count = slot.trip_count.saturating_add(1);
-                    let cooldown = self.backoff_secs(slot.trip_count);
+                    let cooldown = self.transient_backoff_secs(slot.trip_count);
                     slot.circuit = CircuitState::Open;
                     slot.open_until = Some(Instant::now() + Duration::from_secs(cooldown));
                     warn!(
                         provider = provider_id,
                         failures = slot.consecutive_failures,
                         cooldown_secs = cooldown,
-                        "Circuit breaker tripped to Open after consecutive failures"
+                        "Circuit breaker tripped to Open after consecutive transient failures"
                     );
                 }
             }
@@ -320,10 +335,23 @@ impl StabilityScheduler {
         out
     }
 
-    fn backoff_secs(&self, trip_count: u32) -> u64 {
-        let base = self.config.circuit_breaker_base_cooldown_secs.max(5);
-        let shift = trip_count.saturating_sub(1).min(3);
-        (base.saturating_mul(1u64 << shift)).min(120)
+    fn transient_backoff_secs(&self, trip_count: u32) -> u64 {
+        let base = self.config.transient_backoff_base_secs.max(3);
+        let cap = self.config.circuit_breaker_base_cooldown_secs.max(base).min(120);
+        let shift = trip_count.saturating_sub(1).min(4);
+        let raw = base.saturating_mul(1u64 << shift).min(cap);
+        let jitter = if self.config.default_jitter_ms > 0 {
+            rand::thread_rng().gen_range(0..=2)
+        } else {
+            0
+        };
+        raw.saturating_add(jitter)
+    }
+
+    fn rate_limit_backoff_secs(&self, trip_count: u32) -> u64 {
+        let base = self.config.rate_limit_cooldown_secs.max(15);
+        let shift = trip_count.saturating_sub(1).min(2);
+        (base.saturating_mul(1u64 << shift)).min(300)
     }
 }
 
@@ -340,6 +368,7 @@ mod tests {
             default_jitter_ms: 0,
             circuit_breaker_failures: 2,
             circuit_breaker_base_cooldown_secs: 15,
+            ..Default::default()
         });
 
         let err = TransportError::StreamInterrupted("boom".into());
@@ -352,6 +381,47 @@ mod tests {
 
         assert!(sched.resume_provider("deepseek").await);
         assert!(sched.acquire("deepseek").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_and_transient_cooldowns_are_differentiated() {
+        let sched = StabilityScheduler::new(SchedulerConfig {
+            default_min_interval_ms: 0,
+            default_jitter_ms: 0,
+            circuit_breaker_failures: 1,
+            circuit_breaker_base_cooldown_secs: 30,
+            rate_limit_cooldown_secs: 60,
+            transient_backoff_base_secs: 5,
+            ..Default::default()
+        });
+
+        sched
+            .record_error("deepseek", &TransportError::StreamInterrupted("eof".into()))
+            .await;
+        let transient_remain = match sched.acquire("deepseek").await {
+            Err(TransportError::RateLimited { retry_after_secs, .. }) => {
+                retry_after_secs.unwrap_or(0)
+            }
+            other => panic!("expected open circuit, got {other:?}"),
+        };
+        assert!(transient_remain <= 5, "transient cooldown should start around 5s, got {transient_remain}");
+
+        sched
+            .record_error(
+                "chatgpt",
+                &TransportError::RateLimited {
+                    retry_after_secs: None,
+                    message: "too many requests".into(),
+                },
+            )
+            .await;
+        let rl_remain = match sched.acquire("chatgpt").await {
+            Err(TransportError::RateLimited { retry_after_secs, .. }) => {
+                retry_after_secs.unwrap_or(0)
+            }
+            other => panic!("expected open circuit, got {other:?}"),
+        };
+        assert!(rl_remain >= 58, "rate limit cooldown should be ~60s, got {rl_remain}");
     }
 
     #[tokio::test]

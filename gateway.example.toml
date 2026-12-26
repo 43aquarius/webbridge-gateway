@@ -70,6 +70,10 @@ default_min_interval_ms = 2500
 default_jitter_ms = 1200
 circuit_breaker_failures = 3
 circuit_breaker_base_cooldown_secs = 30
+# 触发限流（429 / 频率过快）时的冷却基线秒数（默认 60s）
+rate_limit_cooldown_secs = 60
+# 瞬态故障（断流/解析失败）熔断的短冷却基线秒数（默认 5s，指数退避）
+transient_backoff_base_secs = 5
 
 [models."web/deepseek"]
 provider = "deepseek"
@@ -82,6 +86,12 @@ provider = "qwen"
 
 [models."web/doubao"]
 provider = "doubao"
+
+[models."web/chatgpt"]
+provider = "chatgpt"
+
+[models."web/claude"]
+provider = "claude"
 
 [models."web/mock"]
 provider = "mock"

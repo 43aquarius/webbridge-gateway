@@ -126,6 +126,71 @@ pub struct ProviderPlugin {
 }
 
 impl ProviderPlugin {
+    /// 启动与探活阶段执行插件完整性校验，尽早暴露损坏的 manifest 或空脚本
+    pub fn validate(&self) -> Result<(), TransportError> {
+        let id = self.manifest.id.trim();
+        if self.manifest.schema_version == 0 {
+            return Err(TransportError::Fatal(format!(
+                "invalid provider `{}`: schema_version must be >= 1",
+                self.dir.display()
+            )));
+        }
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(TransportError::Fatal(format!(
+                "invalid provider id `{}` in {}: must be non-empty ASCII [a-zA-Z0-9_-]",
+                self.manifest.id,
+                self.dir.display()
+            )));
+        }
+        if self.manifest.name.trim().is_empty() {
+            return Err(TransportError::Fatal(format!(
+                "invalid provider `{id}`: name must be non-empty"
+            )));
+        }
+        let home = self.manifest.home_url.trim();
+        if !home.starts_with("https://") && !home.starts_with("http://") {
+            return Err(TransportError::Fatal(format!(
+                "invalid provider `{id}`: home_url `{home}` must start with http:// or https://"
+            )));
+        }
+        if matches!(
+            self.manifest.tier,
+            ProviderTier::Tier1Dedicated | ProviderTier::Tier2GenericSse
+        ) && self
+            .manifest
+            .url_patterns
+            .iter()
+            .all(|p| p.trim().is_empty())
+        {
+            return Err(TransportError::Fatal(format!(
+                "invalid provider `{id}`: url_patterns must contain at least one pattern"
+            )));
+        }
+        if self.hook_js.trim().is_empty() {
+            return Err(TransportError::Fatal(format!(
+                "invalid provider `{id}`: hook.js is empty"
+            )));
+        }
+        if self.input_js.trim().is_empty() {
+            return Err(TransportError::Fatal(format!(
+                "invalid provider `{id}`: input.js is empty"
+            )));
+        }
+        if self.manifest.capabilities.max_inline_chars == 0
+            || self.manifest.capabilities.max_turn_inline_chars == 0
+            || self.manifest.capabilities.max_chunks_per_turn == 0
+        {
+            return Err(TransportError::Fatal(format!(
+                "invalid provider `{id}`: max_inline_chars, max_turn_inline_chars, and max_chunks_per_turn must be > 0"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn load_from_dir(dir: &Path) -> Result<Self, TransportError> {
         let manifest_path = dir.join("manifest.json");
         let manifest_raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
@@ -135,7 +200,10 @@ impl ProviderPlugin {
             TransportError::Fatal(format!("invalid manifest {}: {e}", manifest_path.display()))
         })?;
 
-        if manifest.schema_version == 0 || manifest.id.trim().is_empty() || manifest.home_url.trim().is_empty() {
+        if manifest.schema_version == 0
+            || manifest.id.trim().is_empty()
+            || manifest.home_url.trim().is_empty()
+        {
             return Err(TransportError::Fatal(format!(
                 "invalid manifest {}: schema_version, id, and home_url must be non-empty",
                 manifest_path.display()
@@ -183,12 +251,90 @@ impl ProviderPlugin {
             None => None,
         };
 
-        Ok(Self {
+        let plugin = Self {
             manifest,
             hook_js,
             input_js,
             prompt_template,
             dir: dir.to_path_buf(),
-        })
+        };
+        plugin.validate()?;
+        Ok(plugin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_plugin() -> ProviderPlugin {
+        ProviderPlugin {
+            manifest: ProviderManifest {
+                schema_version: 1,
+                id: "sample".into(),
+                name: "Sample Provider".into(),
+                tier: ProviderTier::Tier1Dedicated,
+                home_url: "https://example.com/".into(),
+                url_patterns: vec!["https://example.com/*".into()],
+                allow_tool_calling: true,
+                allow_iframes: false,
+                attach_workers: false,
+                capabilities: ProviderCapabilities {
+                    supports_attachments: true,
+                    max_attachments_per_turn: 5,
+                    max_inline_chars: 2500,
+                    max_turn_inline_chars: 16000,
+                    delivery_mode: DeliveryMode::Chunked,
+                    max_chunks_per_turn: 8,
+                    supports_thinking_stream: true,
+                    preferred_input_mode: "cdp_insert_text".into(),
+                    file_input_selector: None,
+                    send_button_selector: None,
+                    attachment_ready_timeout_secs: 15,
+                    new_chat_ready_timeout_ms: 3000,
+                    prompt_profile: None,
+                    prompt_template_path: None,
+                    init_handshake: Some(true),
+                },
+            },
+            hook_js: "(function(){})();".into(),
+            input_js: "(function(){})();".into(),
+            prompt_template: None,
+            dir: PathBuf::from("providers/sample"),
+        }
+    }
+
+    #[test]
+    fn validate_accepts_well_formed_plugin() {
+        assert!(sample_plugin().validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_bad_home_url_and_empty_scripts() {
+        let mut p = sample_plugin();
+        p.manifest.home_url = "ftp://example.com/".into();
+        assert!(p.validate().is_err());
+
+        let mut p2 = sample_plugin();
+        p2.hook_js = "   ".into();
+        assert!(p2.validate().is_err());
+
+        let mut p3 = sample_plugin();
+        p3.manifest.url_patterns.clear();
+        assert!(p3.validate().is_err());
+    }
+
+    #[test]
+    fn validate_all_bundled_providers() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("providers");
+        for name in ["deepseek", "doubao", "qwen", "yuanbao", "chatgpt", "claude", "mock"] {
+            let dir = root.join(name);
+            let plugin = ProviderPlugin::load_from_dir(&dir)
+                .unwrap_or_else(|e| panic!("provider `{name}` failed validation: {e}"));
+            assert_eq!(plugin.manifest.id, name);
+        }
     }
 }

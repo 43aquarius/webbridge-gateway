@@ -6,11 +6,50 @@
     return !!(el && el.offsetWidth > 0 && el.offsetHeight > 0);
   }
 
+  function isButtonEnabled(el) {
+    if (!isVisible(el)) return false;
+    if (el.disabled) return false;
+    if (el.getAttribute('aria-disabled') === 'true') return false;
+    return true;
+  }
+
+  function clearEditor(el) {
+    if (!el) return false;
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      const proto =
+        el.tagName === 'TEXTAREA'
+          ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement && window.HTMLInputElement.prototype;
+      const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+      if (setter && typeof setter.set === 'function') {
+        setter.set.call(el, '');
+      } else {
+        el.value = '';
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    }
+    el.focus();
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.execCommand('delete', false, null);
+      }
+    } catch (_) {}
+    return true;
+  }
+
   function findEditor() {
     const selectors = ['textarea', 'div[contenteditable="true"]', '[role="textbox"]'];
     for (const sel of selectors) {
-      const el = document.querySelector(sel);
-      if (isVisible(el)) return el;
+      const nodes = document.querySelectorAll(sel);
+      for (const el of nodes) {
+        if (isVisible(el)) return el;
+      }
     }
     return null;
   }
@@ -24,16 +63,25 @@
   }
 
   window.__wbFocusInput = function () {
+    if (typeof window.__wbEnsureDeepseekHook === 'function') window.__wbEnsureDeepseekHook();
     const el = findEditor();
     if (!el) return false;
     el.focus();
     return true;
   };
 
+  window.__wbClearInput = function () {
+    const el = findEditor();
+    if (!el) return false;
+    if (getEditorText(el).length === 0) return true;
+    return clearEditor(el);
+  };
+
   window.__wbSubmitInput = function () {
+    if (typeof window.__wbEnsureDeepseekHook === 'function') window.__wbEnsureDeepseekHook();
     const btns = document.querySelectorAll('div[role="button"], button');
     for (const el of btns) {
-      if (!isVisible(el)) continue;
+      if (!isButtonEnabled(el)) continue;
       const label = (
         el.getAttribute('aria-label') ||
         el.getAttribute('title') ||

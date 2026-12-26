@@ -282,6 +282,109 @@ impl CdpSession {
         }
     }
 
+    /// 对齐 CDP UA 与 sec-ch-ua Client Hints（保留真实内核/系统版本，去除 HeadlessChrome 痕迹）。
+    /// 可通过环境变量 `WEBBRIDGE_UA_OVERRIDE=off` 关闭。
+    pub async fn apply_ua_client_hints_override(&self) -> Result<bool, TransportError> {
+        if let Ok(v) = std::env::var("WEBBRIDGE_UA_OVERRIDE") {
+            let low = v.trim().to_ascii_lowercase();
+            if low == "off" || low == "0" || low == "false" {
+                return Ok(false);
+            }
+        }
+
+        let probe_expr = r#"(async function() {
+            const rawUa = String(navigator.userAgent || '');
+            if (!rawUa || rawUa.includes('Edg/') || !rawUa.includes('Chrome/')) {
+                return null;
+            }
+            const cleanUa = rawUa.replace(/HeadlessChrome\//g, 'Chrome/');
+            const m = /Chrome\/(\d+)\.(\d+\.\d+\.\d+)/.exec(cleanUa);
+            const major = m ? m[1] : '';
+            const fullVer = m ? (m[1] + '.' + m[2]) : '';
+            let hints = {};
+            try {
+                if (navigator.userAgentData && typeof navigator.userAgentData.getHighEntropyValues === 'function') {
+                    hints = await navigator.userAgentData.getHighEntropyValues([
+                        'architecture', 'bitness', 'fullVersionList', 'model', 'platform', 'platformVersion'
+                    ]);
+                }
+            } catch (_) {}
+
+            const baseBrands = (navigator.userAgentData && Array.isArray(navigator.userAgentData.brands))
+                ? navigator.userAgentData.brands.map(b => ({ brand: String(b.brand || ''), version: String(b.version || '') }))
+                : [];
+            const ensureChromeBrand = (list, ver) => {
+                const out = list.filter(b => b.brand && !/headless/i.test(b.brand));
+                const hasChrome = out.some(b => b.brand === 'Google Chrome');
+                const hasChromium = out.some(b => b.brand === 'Chromium');
+                if (!hasChromium && ver) out.push({ brand: 'Chromium', version: ver });
+                if (!hasChrome && ver) out.push({ brand: 'Google Chrome', version: ver });
+                return out;
+            };
+
+            const brands = ensureChromeBrand(baseBrands, major);
+            const rawFullList = Array.isArray(hints.fullVersionList)
+                ? hints.fullVersionList.map(b => ({ brand: String(b.brand || ''), version: String(b.version || '') }))
+                : [];
+            const fullVersionList = ensureChromeBrand(rawFullList, fullVer);
+
+            const platform = String(
+                hints.platform ||
+                (navigator.userAgentData && navigator.userAgentData.platform) ||
+                (cleanUa.includes('Windows') ? 'Windows' : cleanUa.includes('Mac OS X') ? 'macOS' : 'Linux')
+            );
+            const platformVersion = String(hints.platformVersion || (platform === 'Windows' ? '15.0.0' : ''));
+            const architecture = String(hints.architecture || 'x86');
+            const bitness = String(hints.bitness || '64');
+            const model = String(hints.model || '');
+            const mobile = Boolean(navigator.userAgentData && navigator.userAgentData.mobile);
+
+            return {
+                userAgent: cleanUa,
+                userAgentMetadata: {
+                    brands,
+                    fullVersionList,
+                    fullVersion: fullVer,
+                    platform,
+                    platformVersion,
+                    architecture,
+                    model,
+                    mobile,
+                    bitness
+                }
+            };
+        })()"#;
+
+        let info = match self.eval_in_context(None, probe_expr).await {
+            Ok(v) if v.is_object() => v,
+            _ => return Ok(false),
+        };
+        let Some(ua) = info.get("userAgent").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let Some(meta) = info.get("userAgentMetadata") else {
+            return Ok(false);
+        };
+
+        let params = json!({
+            "userAgent": ua,
+            "userAgentMetadata": meta,
+        });
+        match self
+            .call_with_timeout("Emulation.setUserAgentOverride", params, Duration::from_secs(3))
+            .await
+        {
+            Ok(_) => {
+                debug!(ua = ua, "Applied CDP Emulation.setUserAgentOverride with aligned Client Hints");
+                Ok(true)
+            }
+            Err(e) => {
+                debug!("Emulation.setUserAgentOverride skipped: {e}");
+                Ok(false)
+            }
+        }
+    }
+
     /// 将当前标签页置前，避免新建后台标签页受浏览器节流影响而无法聚焦或提交
     pub async fn bring_to_front(&self) -> Result<(), TransportError> {
         let _ = self

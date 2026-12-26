@@ -3,6 +3,10 @@
 // (chat2.qianwen.com `/api/v2/chat`, qianwen.com / tongyi.aliyun.com `/dialog/conversation`,
 // and chat.qwen.ai `/api/v2/chat/completions`).
 (function () {
+  const RATE_LIMIT_RE = /过于频繁|频率过快|稍后再发|稍后再试|请稍后重试|too frequently|rate limit|too many requests|too fast|usage cap|usage limit/i;
+  function isRateLimitText(msg) {
+    return Boolean(msg && RATE_LIMIT_RE.test(String(msg)));
+  }
   if (typeof window !== 'undefined' && typeof window.__wbEnsureQwenHook === 'function') {
     window.__wbEnsureQwenHook();
     return;
@@ -303,6 +307,13 @@
             return res;
           }
           if (!res.ok || !res.body) {
+            try {
+              const errBody = await res.clone().text();
+              if (isRateLimitText(errBody)) {
+                emit('rate_limited', '', 'HTTP ' + res.status + ': ' + errBody.slice(0, 200));
+                return res;
+              }
+            } catch (_) {}
             emit('error', '', 'HTTP ' + res.status + ' from Qwen chat');
             return res;
           }
@@ -375,7 +386,12 @@
               if (xhr.status === 429) {
                 emit('rate_limited', '', 'HTTP 429 from Qwen XHR');
               } else if (xhr.status >= 400) {
-                emit('error', '', 'HTTP ' + xhr.status + ' from Qwen XHR');
+                const errBody = typeof xhr.responseText === 'string' ? xhr.responseText : '';
+                if (isRateLimitText(errBody)) {
+                  emit('rate_limited', '', 'HTTP ' + xhr.status + ': ' + errBody.slice(0, 200));
+                } else {
+                  emit('error', '', 'HTTP ' + xhr.status + ' from Qwen XHR');
+                }
               } else if (xhr.status === 0) {
                 emit('error', '', 'Qwen XHR connection closed unexpectedly');
               } else {
